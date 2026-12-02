@@ -3,6 +3,7 @@ import WPubsubClientComu from '../src/WPubsubClientComu.mjs'
 import {
     getTmpDir,
     cleanDir,
+    injectPersistenceDelay,
     waitEvent,
     waitServerSubscribed,
     startServer,
@@ -116,28 +117,40 @@ describe('api-proto-key', function() {
         assert.strict.deepStrictEqual(uncaught.map((err) => err.message), [])
     })
 
-    it('R-CLIENT-01: WPubsubClientComu收到以Object.prototype既有名稱作為id之訊息時不誤判, 不崩潰, 不污染原型, 仍可正常服務與調用', async function() {
+    //R-CLIENT-01之情境, 供一般與「持久化寫入變慢」兩案共用; tag區分兩案之clientId與服務名稱(同一broker內互不干擾)
+    //同步點: 逐個key發布output與input後, 等服務端對該key之回應送達, 才發下一個key; 不以「收到之總筆數」為同步點,
+    //因broker對QoS1先回PUBACK再發布, 持久化寫入較慢之較早訊息會被較晚者超車, 自己發布之output與input之回送先後不保證(見規則帳本R-BROKER-05),
+    //而本測試所斷言者為服務端之回應與不污染原型, 與回送無關. 修前(aedes於超車時以計數丟棄較早者)以總筆數18為同步點會永遠收不齊, 現由WPubsubServer精確去重而不再遺失
+    let runClient01 = async(tag) => {
+        let topic = `svc-pk${tag}:calc`
+
         //服務端: 提供svc-pk之calc
-        let svc = new WPubsubClientComu('svc-pk', ['calc'], { port, token, clientId: 'pk-svc', timeReconnect: 300 })
+        let svc = new WPubsubClientComu(`svc-pk${tag}`, ['calc'], { port, token, clientId: `pk-svc${tag}`, timeReconnect: 300 })
         clients.push({ wpc: svc })
         svc.on('procFun', ({ func, input, pm }) => {
             pm.resolve(`${input.p1}+${input.p2}=${input.p1 + input.p2}`)
         })
         await waitEvent(svc, 'connect')
-        await waitServerSubscribed(srv, 'pk-svc', 'svc-pk:calc')
+        await waitServerSubscribed(srv, `pk-svc${tag}`, topic)
 
         //原始client: 直接對服務主題發布id為key之訊息(wire上之id由對方決定), 並訂閱同主題觀察服務端回應
-        let raw = await newClient('pk-raw')
-        await raw.wpc.subscribe('svc-pk:calc', 1)
+        let raw = await newClient(`pk-raw${tag}`)
+        await raw.wpc.subscribe(topic, 1)
+        let isResp = (m, key) => {
+            //服務端對key之回應: mode為output, id為key, 內容為calc之結果(自己發布之output內容為'x', 以此區分)
+            return m.message.mode === 'output' && m.message.id === key && m.message.output.msg === '1+2=3'
+        }
         for (let key of keys) {
             //output訊息: 無對應之等待者, 不得誤判為有等待者
-            await raw.wpc.publish('svc-pk:calc', { func: 'calc', id: key, mode: 'output', output: { state: 'success', msg: 'x' } }, 1)
+            await raw.wpc.publish(topic, { func: 'calc', id: key, mode: 'output', output: { state: 'success', msg: 'x' } }, 1)
             //input訊息: 服務端須照常處理並以相同id回應output
-            await raw.wpc.publish('svc-pk:calc', { func: 'calc', id: key, mode: 'input', input: { p1: 1, p2: 2 } }, 1)
+            await raw.wpc.publish(topic, { func: 'calc', id: key, mode: 'input', input: { p1: 1, p2: 2 } }, 1)
+            //等服務端對該key之回應送達(事件同步, 逾時僅防懸置)
+            await raw.inbox.waitMatch((m) => isResp(m, key))
         }
 
-        //raw收到: 自己發布之output與input各1筆(同主題之回送), 加服務端回應之output 1筆, 每個key共3筆
-        let msgs = await raw.inbox.waitCount(keys.length * 3)
+        //raw收到之服務端回應: 每個key恰1筆
+        let msgs = raw.inbox.msgs.slice()
         let outs = msgs.filter((m) => {
             return m.message.mode === 'output' && m.message.output.msg === '1+2=3'
         })
@@ -145,15 +158,31 @@ describe('api-proto-key', function() {
 
         //調用端(僅調用不提供服務, funcs為空陣列): 一般reqServiceFunc仍可正常取得結果
         //註: funcs為空時WPubsubClientComu建構會印出'subscribe topic[] catch Error: Invalid topic empty_topic_list'(mqtt 5.13.3與5.16.1皆同, 見sgud/state/state.md已知缺口), 非本測試之失敗
-        let req = new WPubsubClientComu('svc-req', [], { port, token, clientId: 'pk-req', timeReconnect: 300 })
+        let req = new WPubsubClientComu(`svc-req${tag}`, [], { port, token, clientId: `pk-req${tag}`, timeReconnect: 300 })
         clients.push({ wpc: req })
-        let r = await req.reqServiceFunc('svc-pk', 'calc', { p1: 2, p2: 3 })
+        let r = await req.reqServiceFunc(`svc-pk${tag}`, 'calc', { p1: 2, p2: 3 })
         assert.strict.deepStrictEqual(r, '2+3=5')
 
         //未污染Object.prototype, 且未發生未捕捉例外
         assert.strict.deepStrictEqual(({}).output, undefined)
         assert.strict.deepStrictEqual(({}).state, undefined)
         assert.strict.deepStrictEqual(uncaught.map((err) => err.message), [])
+    }
+
+    it('R-CLIENT-01: WPubsubClientComu收到以Object.prototype既有名稱作為id之訊息時不誤判, 不崩潰, 不污染原型, 仍可正常服務與調用', async function() {
+        await runClient01('')
+    })
+
+    //負載模擬(決定性): output訊息(含自己發布之output與服務端之回應)之持久化寫入延遲150ms, 使其被其後發布之訊息超車
+    //修前(舊測試以收到總筆數18為同步點, 且broker未精確去重)於此條件下收不齊(實測12/18), 此案修前紅, 修後綠
+    it('R-CLIENT-01(持久化寫入變慢之模擬負載): 較早發布之訊息被其後發布者超車時, 服務端之回應仍逐key送達, 不誤判, 不崩潰, 不污染原型', async function() {
+        let restore = injectPersistenceDelay({ enqueueMs: 150, enqueueMatch: '"output"' })
+        try {
+            await runClient01('-slow')
+        }
+        finally {
+            restore()
+        }
     })
 
     it('R-BROKER-04d: 上述情境後broker仍正常服務一般clientId與topic, 且未發出broker-error', async function() {

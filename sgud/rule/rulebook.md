@@ -37,9 +37,27 @@
 - 規則:clientId、topic、訊息 `id` 皆由對方決定,若以普通物件(`{}`)為鍵查表,`__proto__`、`constructor` 等會取到原型上之值(GHSA-52qw-whmv-87c5 之同類).須用 `Object.create(null)`、`Map`、`Object.hasOwn`,或查表前有型別/成員守門.
 - 盤點:Grep `kpPm|kpTopic` 於 `src/`;Grep `hasOwnProperty` 於 `src/`(應為 0).
 - 站點全集與判準(2026-11-09):
-  - `src/WPubsubClientComu.mjs:243` `get(kpPm, id, null)`,`id` 為線上輸入——**刻意不套**:查得值後以 `ispm(pm)` 守門,原型上之值非 Promise 即返回,另 `kpPm[id]`(`:337`)與 `delete kpPm[id]`(`:367`)之 `id` 為本地 `genID()`,非線上輸入.
+  - `src/WPubsubClientComu.mjs:243` `get(kpPm, id, null)`,`id` 為線上輸入——**刻意不套**:查得值後以 `ispm(pm)` 守門,原型上之值非 Promise 即返回,另 `kpPm[id]`(`:332`)與 `delete kpPm[id]`(`:367`)之 `id` 為本地 `genID()`,非線上輸入.
   - `src/WPubsubClientComu.mjs:155` `get(kpTopic, topic, '')`——**刻意不套**:`:124` 已以 `topics.indexOf(topic)` 守門,`kpTopic` 之寫入(`:72`)鍵為本地 funcs.
   - 測試:`test/api-proto-key.test.mjs` R-CLIENT-01(以 6 個原型名稱為 id 發布 input/output 訊息,服務端照常回應、未誤判、未污染原型).
+
+### R-COMU-01 `reqServiceFunc` 須於發布前登記等待者(2026-12-02 新增)
+
+- 規則:服務端之回應可能先於請求之 `publish` 確認(QoS 2 之 PUBCOMP)到達(負載下 LevelDB 寫入變慢,或被調用之服務即為自己),`procOutput` 以 `kpPm[id]` 找等待者;若等 `publish` 完成後才登記,該回應被視為無等待者而丟棄,請求永不返回.故 `kpPm[id] = pmm` 須在 `wpc.publish` 呼叫**之前**;`pmm` 須先掛一個空 `catch`,避免回應先到且為失敗時(`pmm.reject`)於 `await pmm` 掛上處理前成為未處理之拒絕;`publish` 失敗仍以 `pmm.reject(err)` 傳遞.
+- why:修前於 `.then` 內才登記,實測(PUBCOMP 延後 500 ms)5 秒內 `reqServiceFunc` 無結果,為高負載下之偶發懸置.
+- 盤點:Grep `kpPm\[id\] =` 於 `src/`,須恰 1 處且位於 `wpc.publish(` 之前.
+- 站點:`src/WPubsubClientComu.mjs:330-333`(登記)、`:337`(`publish`)、`:362-370`(settle 後刪除).
+- 測試:`test/api-comu.test.mjs` R-COMU-01a(成功回應)、R-COMU-01b(失敗回應且無未處理之拒絕);以事件閘門扣住請求端之 PUBCOMP 直到回應已送達並被處理,修前紅(10 秒防懸置逾時)、修後綠.
+
+### R-BROKER-05 連續發布之 QoS1/2 訊息不得因持久化寫入較慢而遺失;真正重複者仍須去重(2026-12-02 新增,依賴 aedes 1.2.0 之缺陷以套件內緩解處理)
+
+- 規則:同一發布者連續發布之 QoS1/2 訊息,即使前一則之持久化寫入較慢(負載下)而被後一則超車,持久化訂閱者(`clean:false`)仍須全數收到;同一訊息經重疊訂閱(wildcard)多次派發給同一 client 時只送達 1 次.**順序不保證**(超車後較晚發布者先到;MQTT 要求之同主題同 QoS 依序,aedes 於持久化寫入較慢時不維持,本套件不序列化發布流程,見下).
+- 根因(第三方,aedes 1.2.0):QoS1 先回 PUBACK 才發布(`aedes/lib/handlers/publish.js:92-96`);`brokerCounter` 於 `broker.publish` 起點指派(`aedes/aedes.js:228`、`aedes-packet/packet.js:9`),其後經持久化寫入(`aedes/aedes.js:318-327`,`outgoingEnqueueCombi`)才派發;派發時 `dedupe` 以「已派發之最高計數」去重(`aedes/lib/client.js:103,447-459`),計數較小者被視為重複而靜默丟棄.前一則之寫入較慢被後一則超車時,前一則遺失(注入 300 ms 實測:送 `DELAY-first`、`second`,只收到 `second`).QoS2 不受影響(PUBREC 在 `broker.publish` 之後,同一發布者無法超車).
+- 處置(依主控原則 15,套件內處理):`src/WPubsubServer.mjs` `protectDedupe`/`preConnect`——以 aedes 公開之 `preConnect` 選項於連線最前(aedes 於 `registerClient` 之前即還原持久化訂閱,其派發函數於訂閱建立時即被取用)對每個 client 包裝 `deliverQoS`、`deliver0`,改以「已派發之計數集合」精確去重:未見過之計數調整 aedes 內建水位使其放行,真正重複者調整水位使其丟棄(其餘處置仍由 aedes 執行);集合視窗 4096(超過 8192 筆時修剪),視窗外者不記錄(寧可重複不遺失);無 `brokerId` 者(保留訊息)與 `deliverQoS` 降級為 QoS0 時之內部再呼叫不重複判定.依賴 aedes 內部欄位 `client.deliverQoS`/`deliver0`/`duplicates`(不存在時不包裝,由下列測試轉紅).
+- 未採用:①整個停用去重(重疊訂閱會多送);②序列化 broker 發布流程以維持順序(慢訂閱者之背壓會阻塞全 broker 達 `drainTimeout`;retained 之 `storeRetained` 亦在計數指派之後,僅序列化持久化寫入仍不完整).
+- 盤點:Grep `preConnect` 於 `src/`(須 `createBroker` 傳入);Grep `duplicates` 於 `src/`(僅 `protectDedupe` 內).
+- 測試:`test/api-broker-order.test.mjs`(測試替身令持久化寫入變慢,以柵欄訊息判定有無遺失,不等時間):05a(QoS1、QoS2 各一:第 1 則延遲 300 ms,兩則皆收到)、05b(QoS1 連發 30 則,延遲依計數 0~160 ms 循環使相互超車,30 則各收到 1 次)、05c(重疊訂閱只送達 1 次)、05d(QoS0 降級給 QoS1 與 QoS0 訂閱者各 1 次)、05e(9000 則經重疊訂閱各 1 次,觸發集合修剪).變異:移除緩解(等同修前)05a-QoS1、05b 紅;停用去重或讓重複放行 05c 紅;拿掉再呼叫保護 05d 紅;修剪條件錯誤 05e 紅.
+- 因此 `test/api-proto-key.test.mjs` R-CLIENT-01 等不以「收到之總筆數」或「自己發布之回送」為同步點,逐項等待所斷言之訊息.
 
 ## 二、測試規則(由規格產出之測試項目)
 
@@ -57,8 +75,10 @@
 | R-RECONNECT-01 | broker 關閉後以同 storage 重啟,client 自動重連(connect)並可再收發、再訂閱 | `test/api-restart.test.mjs` |
 | R-RECONNECT-02 | 以全新 storage 重啟(無舊 session),client 重連後自動重新訂閱,可再收發 | `test/api-restart.test.mjs` |
 | R-BROKER-04a/b/c/d | 以 `__proto__`、`constructor`、`toString`、`hasOwnProperty`、`valueOf`、`prototype` 為 clientId、完整 topic、重複 clientId 取代連線,broker 不崩潰且一般連線仍可用,無 uncaughtException、無 broker-error(驗 GHSA-52qw-whmv-87c5 修補) | `test/api-proto-key.test.mjs` |
-| R-CLIENT-01 | 見 R-ARCH-05 | `test/api-proto-key.test.mjs` |
-| (既有)事件序列 | server/client 事件之整體序列(`pubsub.test.mjs`)與服務調用(`pubsub_comu.test.mjs`) | `test/pubsub.test.mjs`、`test/pubsub_comu.test.mjs` |
+| R-CLIENT-01 | 見 R-ARCH-05;另有「持久化寫入變慢之模擬負載」變體(output 訊息之寫入延遲 150 ms,使較早發布者被超車) | `test/api-proto-key.test.mjs` |
+| R-COMU-01a/b | 見 R-COMU-01 | `test/api-comu.test.mjs` |
+| R-BROKER-05a/b/c/d/e | 見 R-BROKER-05(連續發布超車不遺失、重疊訂閱不重複、QoS0 降級、大量訊息) | `test/api-broker-order.test.mjs` |
+| (既有)事件序列 | server/client 事件之整體序列(`pubsub.test.mjs`)與服務調用(`pubsub_comu.test.mjs`);各含一個「broker 啟動延遲 3500 ms(持久化 setup 注入延遲)」之負載模擬變體,事件序列須不變 | `test/pubsub.test.mjs`、`test/pubsub_comu.test.mjs` |
 
 ### 埠與資料夾分配(固定,≥ 8000,各測試檔不同)
 
@@ -70,6 +90,8 @@
 | `api-persistence.test.mjs` | 8762、8765(R-PERSIST-03 之第二 server) | `test/_tmp/api-persistence/db` |
 | `api-restart.test.mjs` | 8763 | `test/_tmp/api-restart/db1`、`db2` |
 | `api-proto-key.test.mjs` | 8764 | `test/_tmp/api-proto-key/db` |
+| `api-comu.test.mjs` | 8770 | `test/_tmp/api-comu/db` |
+| `api-broker-order.test.mjs` | 8771 | `test/_tmp/api-broker-order/db` |
 
 8766-8769 為探測腳本(`./tmp/`)保留,不入測試.
 
@@ -79,14 +101,19 @@
 |---|---|
 | `src/WPubsubServer.mjs`(broker、持久化、關閉、驗證) | 全部(`npm test`,約 10 秒) |
 | `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部 |
-| `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs` |
+| `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs`、`api-comu.test.mjs` |
+| `test/tools/pubsubTestHelper.mjs`(含 `injectPersistenceDelay`) | 全部 |
 | 升級 aedes、aedes-persistence、aedes-persistence-level、mqtt | 全部,另驗 R-ARCH-04 |
 
 ### 測試所依之行為(改動時須同步檢查)
 
 - QoS1 為至少一次:client 收到訊息後立即關閉 broker,其 PUBACK 可能尚未被處理,重連後以 DUP 重送;故重啟類測試不斷言總筆數(`api-restart.test.mjs` R-RECONNECT-01).
 - 離線補收之測試須等 server 端 `client-out` 後才發布,否則訊息屬即時送達而非離線期間.
-- `WPubsubClient` 之 `subscribe`/`publish` 以 `wsemi` `waitFun` 等待 online(週期 1 秒、至多 200 次);測試於 `connect` 事件後才呼叫,避免被輪詢週期拉長.
+- `WPubsubClient` 之 `subscribe`/`publish` 以 `wsemi` `waitFun` 等待 online(週期 1 秒、至多 200 次);測試於 `connect` 事件後才呼叫,避免被輪詢週期拉長.(`pubsub.test.mjs`、`pubsub_comu.test.mjs` 刻意於 connect 前呼叫,以涵蓋 README 範例之用法,其 `await` 只受輪詢週期拉長,不影響斷言.)
+- **不以固定延時或定時 `clear` 同步**(2026-12-02 ps776):舊 `pubsub*.test.mjs` 以 `setTimeout` 定時 clear(server 6000 ms、client 於 subscribe 完成後 5000 ms),兩者僅差數十毫秒;client 較晚達 2 秒以上時,mqtt 於 server 關閉後自動重連(`timeReconnect` 預設 2000 ms)失敗,每次失敗皆發 `close`(`mqtt/build/lib/client.js:380-384`),序列多一個 `close`.現行寫法:client 完成後才 clear 並等其 `close` 與 server 之 `client-out`,最後才 clear server.
+- **事件序列中無保證之先後**(依 MQTT 與 aedes 行為,不得斷言其順序):①同一 client 之 QoS 2 `publish` 完成(PUBCOMP)與收到自己訂閱之訊息(broker 之 PUBREL 觸發);②同一連線連續兩個 SUBSCRIBE 之 server 端 `subscribe` 事件先後(各自經持久化寫入);③連續發布之 QoS1 訊息之送達先後(只保證不遺失,見 R-BROKER-05).有因果保證者(connect → subscribe 結果 → 發布;A 之訂閱經 server 確認後才建 B;請求之回應在發布之後)逐位斷言.
+- **「已訂閱」須以 server 之 `subscribe` 事件為閘門**再發布請求(`pubsub_comu.test.mjs` 之 A 先於 B;`api-*` 之 `waitServerSubscribed`),否則請求可能先於訂閱而遺失(持久化 session 於首次訂閱前無離線佇列).
+- **測試替身 `injectPersistenceDelay`**(`test/tools/pubsubTestHelper.mjs`):於 aedes-persistence-level 之 async 實作暫時替換 `setup`(broker 啟動變慢)、`outgoingEnqueueCombi`(QoS1/2 發布後之持久化寫入變慢,使較早者被超車)、`incomingDelPacket`(以 `incomingDelHook` 事件閘門扣住特定 client 之 PUBCOMP);回傳 `restore()`,須於 `afterEach`/`finally` 呼叫;aedes 持久化結構改變時明確拋錯而非靜默失效.閘門之屏障計時器(`setTimeout(…,1)`)依 Node 同時長計時器依建立順序觸發之保證,使 `WPubsubClientComu` 之 1 ms 脫勾處理必先執行.
 
 ## 三、破壞性變更紀錄
 

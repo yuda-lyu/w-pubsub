@@ -20,6 +20,24 @@
 - 重連後 session 存在(同 storage)則不重送 subscribe;全新 storage(sessionPresent 為 false)則 client 自動重新訂閱(server 端可見 `subscribe` 事件).
 - `subscribe([])` 於 5.13.3 與 5.16.1 皆回 `Invalid topic empty_topic_list`(見 state.md 已知缺口).
 
+## 高負載下偶發紅燈之查證(2026-12-02,全庫連動跟跑 13 passing/3 failing,單獨重跑與其後 4 輪皆綠)
+
+三案之分類與根因(逐案以注入延遲之測試替身決定性重現,舊測試於注入下得同樣失敗訊息):
+
+1. **`pubsub`、`pubsub_comu` 多一個 `close`——測試缺陷(固定計時器同步)**:舊測試 server 於 6000 ms `clear`、client 於 subscribe 完成後 5000 ms `clear`;client 之 `subscribe` 於 connect 前呼叫,被 `waitFun` 輪詢量化為 1 秒之倍數(實測 connect 72 ms、subscribe 1056 ms 才完成),故兩者 clear 僅差數十毫秒(實測 6008 ms 對 6071 ms).負載下 client 連線延後達 2 秒以上(注入持久化 setup 延遲 3500 ms 即重現),server 先關閉後 mqtt 於 `reconnectPeriod`(預設 2000 ms)自動重連,連線被拒(`ECONNREFUSED`)再發一次 `close`(mqtt 每次 stream 關閉皆發 `close`,`mqtt/build/lib/client.js:380-384`)——**產品未重複發出 `close`**.修法:事件同步(client 完成後才 clear 並等其 `close` 與 server 之 `client-out`,最後才 clear server).
+2. **`R-CLIENT-01` 只收到 16/18 則——broker 層缺陷(第三方 aedes 1.2.0,已於套件內緩解)**:QoS1 發布者收到 PUBACK 時 broker 尚未開始發布(`aedes/lib/handlers/publish.js:92-96`);`brokerCounter` 於 `broker.publish` 起點指派,其後經 LevelDB 持久化寫入才派發;派發時以最高水位計數去重(`aedes/lib/client.js:447-459`),計數小於已派發者即靜默丟棄.連續發布之前一則寫入較慢被後一則超車即遺失(注入 300 ms:送 2 則只收到第 2 則);QoS2 不受影響(PUBREC 在 `broker.publish` 之後).缺的 2 則正是該測試自己發布之 output 訊息之回送(其後之 input 先派發).**因果驗證**:套件內緩解後,連舊同步點(收滿 18 則)在注入延遲下亦轉綠.修法:`WPubsubServer` 以 `preConnect` 包裝派發函數改為精確去重(R-BROKER-05);測試亦不再以總筆數或回送為同步點.過程中另評估並放棄:整個停用去重(重疊訂閱多送)、序列化發布流程(慢訂閱者背壓阻塞全 broker;retained 之 `storeRetained` 在計數指派之後,僅序列化持久化寫入不完整);`restoreSubs` 先於 `registerClient`,故掛在 `client` 事件過晚,須經 `preConnect`.
+3. **額外發現之產品缺陷(R-COMU-01)**:`reqServiceFunc` 等 `publish` 完成才登記等待者,回應先到即被丟棄而懸置;PUBCOMP 延後 500 ms 即重現(13 ms → 5 秒仍無結果).已修(發布前登記).
+
+可重用之作法:
+
+- **以測試替身注入持久化延遲**取代加壓:`test/tools/pubsubTestHelper.mjs` 之 `injectPersistenceDelay`(`setup`、`outgoingEnqueueCombi` 含依訊息決定延遲之 `enqueueDelayFn`、`incomingDelPacket`),比 CPU 加壓更能決定性重現,且單次 < 10 秒.本機 8 核下以 2 行程 CPU 壓力加事件迴圈阻塞,舊測試亦未紅(全庫連動之多套件並行使連線延後 2 秒以上才現形),故重現靠注入而非加壓.
+- **事件閘門 + 屏障計時器**使「回應先到、發布確認後到」決定性發生:扣住請求端之 PUBCOMP 直到回應已送達,再排一個與被測碼同為 1 ms 之計時器作屏障(Node 同時長計時器依建立順序觸發).僅閘門而無屏障時,修前碼亦綠(PUBCOMP 在 `reqServiceFunc` 之 1 ms 脫勾處理前即回).
+- **柵欄訊息**判定「有無遺失」而不等時間:server 對兩則之 `publish` 事件皆已發出後(派發嘗試先於該事件),再發一則柵欄訊息並等其送達;同一連線依序,先前已派發者必已先到.
+- **修前鏡像**:`git archive HEAD src test | tar -x -C <相對路徑>`(Git Bash 之 `tar -C` 不可帶磁碟機代號),放在專案 `tmp/` 內,裸名匯入向上解析至本套件 `node_modules`,不建目錄連結;以同一負載跑修前鏡像與現行測試比對.
+- 事件序列中 MQTT 與 aedes 不保證之先後(QoS2 發布完成 vs 收到自己之訊息;同連線兩個 SUBSCRIBE 之 server 事件)不得逐位斷言,見規則帳本.
+- 變異驗證中 `mocha` 不會把非 mocha 錯誤之 `unhandledRejection` 轉為失敗(「移除 `pmm.catch`」之變異曾存活),須測試內自行收集並斷言.
+- 真實負載對照(2 行程低於標準優先權之 CPU 壓力加每 1000 ms 阻塞 400 ms,及重度每 3000 ms 阻塞 1500 ms):修前鏡像 5/5 全綠(未能重現),僅注入延遲可重現.
+
 ## 測試撰寫經驗
 
 - **舊版驗證法**:`git archive HEAD src package.json` 解到 `./tmp/<夾>/`,於該夾 `npm i --omit=dev` 並釘舊版(`aedes-persistence-level@9.1.2 aedes-persistence@10.2.2 --save-exact`),把新測試與 `test/tools` 複製進去,用本套件之 mocha 直接跑該夾之測試檔,即得「修前」結果(不需 stash/checkout).舊版案例有逾時掛起,須給 `quiet-run --timeout`.
