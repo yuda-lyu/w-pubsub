@@ -38,11 +38,20 @@
 - 變異驗證中 `mocha` 不會把非 mocha 錯誤之 `unhandledRejection` 轉為失敗(「移除 `pmm.catch`」之變異曾存活),須測試內自行收集並斷言.
 - 真實負載對照(2 行程低於標準優先權之 CPU 壓力加每 1000 ms 阻塞 400 ms,及重度每 3000 ms 阻塞 1500 ms):修前鏡像 5/5 全綠(未能重現),僅注入延遲可重現.
 
+## 事件驅動等待上線之改寫與其測試(2026-12-02 ps814)
+
+- **設計取捨**:等待者掛**內部**事件 `__online__`(`ev.on`/`ev.off`,不用對外之 `connect`)並於 `client.on('connect')` 先喚醒、再 `emit('connect')`.理由:①使用者 `removeAllListeners('connect')` 不會使等待者懸置;②對外 `connect` 監聽器於同步拋錯時,eventemitter3 之 `emit` 外拋並中止其後之監聽器,等待者若排在其後即不被喚醒(修前之 `online` 旗標輪詢不受此影響,故須保留此性質);③測試可由 `listenerCount('__online__')` 直接觀察「等待中之呼叫數」與洩漏.`ev` 為 eventemitter3,`emit` 迭代時監聽器自我移除安全(`removeListener` 建新陣列).worker 版僅轉發 `toolg/gDistRollup.mjs` 之 `evNames` 所列事件,內部事件不外洩.
+- **逾時語意以單一計時器還原**:`waitFun` 預設 attemptNum 200、週期 1000 ms,第 201 個週期仍未成立才 reject 字串 `'exceeded attemptNum'`,即 201000 ms;新實作一個 `setTimeout(201000)`.逾時處不需再查 `online`(等待者只存在於 offline 期間,任何上線已喚醒並清除計時器,該分支不可達,已刪).`clear()` 後仍在等待者與修前相同,等到逾時才 reject,計時器仍拖住行程至多 201 秒(修前之 `setInterval` 亦然).
+- **以假時鐘證明「不依賴輪詢週期」比量測毫秒穩**:呼叫前以 `mock.timers.enable({ apis: ['setInterval'] })` 凍結(不 tick),修前之 `waitFun` 永不完成(10 秒防懸置逾時而紅),修後於 connect 後即完成;與負載無關.逾時語意則同時凍結 `setTimeout` 與 `setInterval`,逐 1000 ms 推進並 `await setImmediate`(不被凍結)排空微任務,**新舊實作同一案皆綠**(修前亦綠即「語意不變」之證據,見規則帳本 02e、02f).白箱斷言(`listenerCount`)與黑箱斷言(完成與否)分案,修前才能對黑箱案保持綠.
+- **`mock.timers` 之陷阱**:①凍結窗內 mqtt 重設 keepalive 時,被凍結之 `clearInterval` 清不掉**凍結前已建立**之真實計時器,行程於測試結束後被拖住(單檔 mocha 不退出,`quiet-run` 逾時 300 秒才結束);已 online 之案須先凍結再建 client,並於假時鐘仍啟用時 `clear()`.以 `node --import <腳本>` 於數秒後印 `process.getActiveResourcesInfo()` 與 `process._getActiveHandles()` 可定位(mocha 之 `--import` 於 Windows 路徑會 `ERR_UNSUPPORTED_ESM_URL_SCHEME`,改 `node --import ./x.mjs node_modules/mocha/bin/mocha.js …`).②`mock.timers.reset()` 放 `afterEach`,失敗時亦還原.③mocha 於載入時保存原始計時器,不受凍結影響.
+- **逾時計時器洩漏之觀察**:測試內暫時包覆 `globalThis.setTimeout`/`clearTimeout`(延遲 ≥ 100000 ms 者記錄),完成後斷言每個等待上限之計時器皆已被清除(`finally` 還原);變異「喚醒後不清計時器」僅此案抓得到.
+- **以實跑對照修前之時刻**(一次性探測腳本,未入庫:建 client 不等 connect 即呼叫,記 connect 與完成時刻;修前之鏡像以 `git archive` 或改前副本取得):修前 connect 後 993~1015 ms,修後 1~5 ms.
+
 ## 測試撰寫經驗
 
 - **舊版驗證法**:`git archive HEAD src package.json` 解到 `./tmp/<夾>/`,於該夾 `npm i --omit=dev` 並釘舊版(`aedes-persistence-level@9.1.2 aedes-persistence@10.2.2 --save-exact`),把新測試與 `test/tools` 複製進去,用本套件之 mocha 直接跑該夾之測試檔,即得「修前」結果(不需 stash/checkout).舊版案例有逾時掛起,須給 `quiet-run --timeout`.
 - **QoS1 重送**:收到訊息後立即關閉 broker,PUBACK 可能未被處理,重連後 DUP 重送(probe:無等待 3/3 重送、等 300 ms 後 2/2 不重送);重啟類測試勿斷言總筆數.
 - **離線補收**:須等 server `client-out` 後才發布;新 client 以同 clientId、不呼叫 subscribe 即可補收.
 - **先查後等**:server 事件已發生之競態以「先查 `startServer` 紀錄之 events,無才掛 `waitEvent`」解(查與掛之間無 await 即不漏),見 `waitServerSubscribed`.
-- `waitFun`(`WPubsubClient` 等待 online 用)週期 1 秒:離線時呼叫 `publish`/`subscribe` 會被輪詢週期拉長,測試於 `connect` 後才呼叫.
+- (2026-12-02 ps814 已改)`WPubsubClient` 原以 `waitFun`(週期 1 秒)等待 online,離線時呼叫 `publish`/`subscribe`/`unsubscribe` 被量化為 1 秒之倍數;現為事件驅動(R-CLIENT-02),connect 前呼叫即在 connect 事件後 1~5 ms 完成(實測修前 connect 後 993~1015 ms、修後 1~5 ms).測試不必再為避開輪詢而等 `connect` 才呼叫.
 - LevelDB 於 Windows 之資料夾刪除須先 `db.close()`;`fs.rmSync` 加 `maxRetries`.
