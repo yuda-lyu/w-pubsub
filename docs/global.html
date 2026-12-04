@@ -142,13 +142,15 @@
     <dt class="tag-description">Description:</dt>
     <dd class="tag-description"><ul class="dummy"><li><p>建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能</p>
 <p><code>subscribe</code>、<code>unsubscribe</code>、<code>publish</code> 於尚未上線（含斷線重連期間）呼叫時會等待上線：已上線則立即執行，否則於 <code>connect</code> 事件發生當下繼續（事件驅動，無輪詢延遲）；
-最久等待 201 秒，仍未上線則 reject 固定字串 <code>'exceeded attemptNum'</code>。</p></li></ul></dd>
+最久等待 201 秒，仍未上線則 reject 固定字串 <code>'exceeded attemptNum'</code>。</p>
+<p>opt須為一般物件(原型為Object.prototype或null), 只讀其自有屬性; 一般之鍵給了而無效即改用預設(opt.debug為true時另輸出警告, 不含傳入之值).
+連線目標(opt.url, opt.port)與憑證(opt.token)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於任何連線.</p></li></ul></dd>
     
 
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="WPubsubClient.mjs.html">WPubsubClient.mjs</a>, <a href="WPubsubClient.mjs.html#line122">line 122</a>
+        <a href="WPubsubClient.mjs.html">WPubsubClient.mjs</a>, <a href="WPubsubClient.mjs.html#line154">line 154</a>
     </li></ul></dd>
     
 
@@ -325,7 +327,7 @@
                 </td>
             
 
-            <td class="description last"><p>MQTT broker 連線 URL</p></td>
+            <td class="description last"><p>MQTT broker 連線 URL, 須恰為&lt;協定&gt;://&lt;主機&gt;(主機為名稱、IPv4或[IPv6]), 協定限 mqtt、mqtts、tcp、ssl、tls、ws、wss(瀏覽器端實際以WebSocket連線: mqtts、ssl、tls、wss加密, 其餘不加密), 不得帶帳密、埠、路徑、查詢或錨點; 給了而無效即拒絕建構</p></td>
         </tr>
 
     
@@ -339,6 +341,9 @@
             
                 
 <span class="param-type">Number</span>
+|
+
+<span class="param-type">String</span>
 
 
 
@@ -365,7 +370,7 @@
                 </td>
             
 
-            <td class="description last"><p>Broker 連線 port</p></td>
+            <td class="description last"><p>Broker 連線 port, 整數1~65535(可為數字字串), 給了而無效即拒絕建構</p></td>
         </tr>
 
     
@@ -405,7 +410,7 @@
                 </td>
             
 
-            <td class="description last"><p>連線時用來驗證的 Token</p></td>
+            <td class="description last"><p>連線時用來驗證的 Token, 字串(空字串代表不帶憑證), 給了而非字串即拒絕建構</p></td>
         </tr>
 
     
@@ -443,7 +448,7 @@
                 </td>
             
 
-            <td class="description last"><p>指定 Client ID，若未指定則自動產生</p></td>
+            <td class="description last"><p>指定 Client ID(非空字串)，未給或無效則自動產生</p></td>
         </tr>
 
     
@@ -457,6 +462,9 @@
             
                 
 <span class="param-type">Number</span>
+|
+
+<span class="param-type">String</span>
 
 
 
@@ -483,7 +491,85 @@
                 </td>
             
 
-            <td class="description last"><p>斷線後重新連線的間隔時間（毫秒）</p></td>
+            <td class="description last"><p>斷線後重新連線的間隔時間（毫秒）, 整數1~2147483647, 無效者改用預設 2000</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>debug</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">Boolean</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                    <code>false</code>
+                
+                </td>
+            
+
+            <td class="description last"><p>是否於一般之鍵改用預設時輸出警告</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>funLog</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">function</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                </td>
+            
+
+            <td class="description last"><p>警告輸出函數, 僅opt.debug為true時有作用, 未給則用console.warn</p></td>
         </tr>
 
     
@@ -510,6 +596,36 @@
 
 
 
+<h5 class="h5-throws">Throws:</h5>
+
+        
+
+<dl>
+    <dt>
+        <div class="param-desc usertext">
+        <p>opt本身非一般物件、opt.url、opt.port或opt.token給了而無效</p>
+        </div>
+    </dt>
+    <dd></dd>
+    <dt>
+        <dl class="param-type">
+            <dt>
+                Type
+            </dt>
+            <dd>
+                
+<span class="param-type">Error</span>
+
+
+
+            </dd>
+        </dl>
+    </dt>
+    <dd></dd>
+</dl>
+
+
+    
 
 
 <h5 class="h5-returns">Returns:</h5>
@@ -707,7 +823,7 @@
                 </td>
             
 
-            <td class="description last"><p>函數名稱陣列</p></td>
+            <td class="description last"><p>函數名稱陣列, 空陣列代表僅調用不提供服務(不訂閱任何主題)</p></td>
         </tr>
 
     
@@ -747,7 +863,7 @@
                 </td>
             
 
-            <td class="description last"><p>設定選項</p>
+            <td class="description last"><p>設定選項, 原樣交給WPubsubClient檢測與使用(檢測規則見其說明; opt.url、opt.port、opt.token給了而無效或opt非一般物件即拒絕建構)</p>
                 <h6>Properties</h6>
                 
 
@@ -810,7 +926,7 @@
                 </td>
             
 
-            <td class="description last"><p>MQTT broker 連線 URL</p></td>
+            <td class="description last"><p>MQTT broker 連線 URL, &lt;協定&gt;://&lt;主機&gt;, 不得帶帳密、埠、路徑、查詢或錨點</p></td>
         </tr>
 
     
@@ -824,6 +940,9 @@
             
                 
 <span class="param-type">Number</span>
+|
+
+<span class="param-type">String</span>
 
 
 
@@ -942,6 +1061,9 @@
             
                 
 <span class="param-type">Number</span>
+|
+
+<span class="param-type">String</span>
 
 
 
@@ -1042,13 +1164,15 @@
     <dt class="tag-description">Description:</dt>
     <dd class="tag-description"><ul class="dummy"><li><p>建立一個支援 Token 驗證與 LevelDB 持久化儲存的 MQTT Server</p>
 <p>建構為同步, 內部非同步啟動 aedes broker(須Node.js 20以上); 埠於建構時即開始監聽, 連線待broker就緒才處理.
-broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clear()依序關閉broker, server與LevelDB.</p></li></ul></dd>
+broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clear()依序關閉broker, server與LevelDB.</p>
+<p>opt須為一般物件(原型為Object.prototype或null), 只讀其自有屬性.
+各鍵(監聽埠opt.port、寫入目標opt.storage、安全相關opt.tokens)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於開啟資料庫與監聽.</p></li></ul></dd>
     
 
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="WPubsubServer.mjs.html">WPubsubServer.mjs</a>, <a href="WPubsubServer.mjs.html#line98">line 98</a>
+        <a href="WPubsubServer.mjs.html">WPubsubServer.mjs</a>, <a href="WPubsubServer.mjs.html#line124">line 124</a>
     </li></ul></dd>
     
 
@@ -1199,6 +1323,9 @@ broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clea
             
                 
 <span class="param-type">Number</span>
+|
+
+<span class="param-type">String</span>
 
 
 
@@ -1225,7 +1352,7 @@ broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clea
                 </td>
             
 
-            <td class="description last"><p>要監聽的 TCP 連接埠 (預設 8080)</p></td>
+            <td class="description last"><p>要監聽的 TCP 連接埠, 整數1~65535(可為數字字串), 給了而無效即拒絕建構</p></td>
         </tr>
 
     
@@ -1265,7 +1392,7 @@ broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clea
                 </td>
             
 
-            <td class="description last"><p>持久化資料儲存目錄 (LevelDB 路徑)</p></td>
+            <td class="description last"><p>持久化資料儲存目錄 (LevelDB 路徑), 非空字串, 給了而無效即拒絕建構</p></td>
         </tr>
 
     
@@ -1305,7 +1432,7 @@ broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clea
                 </td>
             
 
-            <td class="description last"><p>可接受的連線 token 列表，若為空則允許所有連線</p></td>
+            <td class="description last"><p>可接受的連線 token 列表(非空字串之陣列)；未給或空陣列則允許所有連線；給了而非非空字串之陣列(如字串、['']、[undefined])即拒絕建構；白名單與是否驗證於建構時定案, 其後改寫該陣列不影響</p></td>
         </tr>
 
     
@@ -1332,6 +1459,36 @@ broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clea
 
 
 
+<h5 class="h5-throws">Throws:</h5>
+
+        
+
+<dl>
+    <dt>
+        <div class="param-desc usertext">
+        <p>opt本身非一般物件、opt.port、opt.storage或opt.tokens給了而無效</p>
+        </div>
+    </dt>
+    <dd></dd>
+    <dt>
+        <dl class="param-type">
+            <dt>
+                Type
+            </dt>
+            <dd>
+                
+<span class="param-type">Error</span>
+
+
+
+            </dd>
+        </dl>
+    </dt>
+    <dd></dd>
+</dl>
+
+
+    
 
 
 <h5 class="h5-returns">Returns:</h5>
@@ -1382,7 +1539,7 @@ broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clea
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Thu Dec 03 2026 14:28:13 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Fri Dec 04 2026 20:27:31 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>

@@ -157,7 +157,7 @@ describe('api-proto-key', function() {
         assert.strict.deepStrictEqual(outs.map((m) => m.message.id).sort(), keys.slice().sort())
 
         //調用端(僅調用不提供服務, funcs為空陣列): 一般reqServiceFunc仍可正常取得結果
-        //註: funcs為空時WPubsubClientComu建構會印出'subscribe topic[] catch Error: Invalid topic empty_topic_list'(mqtt 5.13.3與5.16.1皆同, 見sgud/state/state.md已知缺口), 非本測試之失敗
+        //註: funcs為空時WPubsubClientComu不訂閱任何主題(2026-12-04起, 見R-COMU-02)
         let req = new WPubsubClientComu(`svc-req${tag}`, [], { port, token, clientId: `pk-req${tag}`, timeReconnect: 300 })
         clients.push({ wpc: req })
         let r = await req.reqServiceFunc(`svc-pk${tag}`, 'calc', { p1: 2, p2: 3 })

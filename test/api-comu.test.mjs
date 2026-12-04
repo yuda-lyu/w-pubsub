@@ -68,7 +68,7 @@ describe('api-comu', function() {
         await waitServerSubscribed(srv, 'comu-svc', 'svc-comu:calc')
         await waitServerSubscribed(srv, 'comu-svc', 'svc-comu:boom')
 
-        //調用端(funcs給一個不被使用之名稱, 避免空funcs建構時之雜訊輸出, 見sgud/state/state.md已知缺口)
+        //調用端(funcs給一個不被使用之名稱, 以其訂閱經server確認作為調用端就緒之閘門)
         req = new WPubsubClientComu('svc-comu-req', ['idle'], { port, token, clientId: 'comu-req', timeReconnect: 300 })
         await waitEvent(req, 'connect')
         await waitServerSubscribed(srv, 'comu-req', 'svc-comu-req:idle')

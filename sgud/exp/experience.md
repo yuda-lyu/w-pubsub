@@ -47,6 +47,25 @@
 - **逾時計時器洩漏之觀察**:測試內暫時包覆 `globalThis.setTimeout`/`clearTimeout`(延遲 ≥ 100000 ms 者記錄),完成後斷言每個等待上限之計時器皆已被清除(`finally` 還原);變異「喚醒後不清計時器」僅此案抓得到.
 - **以實跑對照修前之時刻**(一次性探測腳本,未入庫:建 client 不等 connect 即呼叫,記 connect 與完成時刻;修前之鏡像以 `git archive` 或改前副本取得):修前 connect 後 993~1015 ms,修後 1~5 ms.
 
+## opt 檢測收嚴(2026-12-04 ps894)
+
+- **「改用預設」之失效方向決定要不要嚴格**:預設值代表「全部放行」(`tokens: []`)或「連到別處」(`url: 'mqtt://localhost'`)時,把型別不對當成未給即是安全缺陷;修前 `isearr` 對字串、`['']`、`[undefined]` 皆回 false,於是落到 `[]` 而全部放行.實測以「未帶 token 之 client 能否連上」為判準,不以讀碼推論.
+- **改讀法時,既有「換成新陣列」是隱性行為**:舊碼 `if (!isearr(tokens)) tokens = []` 使 `[]` 也被換成新陣列,呼叫端事後改寫不影響放行;改為沿用呼叫端參照後,`[]` 再 `push` 變成全部拒絕.以「建構後改寫傳入之陣列」之探測才抓到(測試全綠時看不出).
+- **`getOptReader` 對非一般物件之 opt**:一般之鍵視為未給,`rd.strict` 之鍵拒絕.原用 `lodash get` 讀者(含繼承屬性、類別實例),改用後若沒有任何 strict 鍵,類別實例設定會被靜默忽略——判定各鍵嚴格與否時一併考慮此點.
+- **wsemi `pmConvertResolve` 不是通用的 then/catch 收斂**:拒絕值形似 `{ reason: 'cancelled' }` 者改判 `cancelled` 並丟掉原值;拒絕值來自使用端之 `procFun` 時不可套(調用端只認 `success`/`error`,會懸置).盤查建議「直接改用」之項目仍須逐一讀該函數之說明並以變異證明.
+- **wsemi `isearr` 不等於「是否陣列」**:空陣列回 false;判「是否陣列」用 `Array.isArray`.
+- **測連線目標**:`mqtt.connect` 為不可設定之 getter,無法替換;改攔 `net.createConnection`(mqtt 之 TCP 串流經它建立),記錄目標後改連 `listen(0)` 取得之無人監聽埠.測「無效即拒絕」時以替換 `net.Server.prototype.listen` 避免修前版真的占用埠.
+
+- **「檢查之值即使用之值」要含「是否啟用」之判定**:本輪初版只把查詢集合取副本,`authenticate` 之「白名單為空」仍讀呼叫端陣列,清空即全部放行;為保 `[]` 行為又加了權宜寫法,外審指出後改為全部只讀副本,兩處行為都對、碼更短.
+- **斷言「拒絕前沒有副作用」不能只看目錄是否存在**:LevelDB 之開啟以微任務排入,拋錯當下目錄尚未建立,把 `new Level` 移到檢測前之錯誤仍可能綠;改攔 `Level.prototype.open`,等一輪事件迴圈後斷言呼叫 0 次.
+- **worker 版之 opt 經結構化複製**:類別實例到 worker 內是一般物件(檢測因此放行)、函數(`funLog`)於主執行緒拋 `DataCloneError`;opt 檢測之說明須分開寫.
+
+## `url`、`port` 嚴格判定(2026-12-04 ps894b)
+
+- **以字串組連線位址(`${url}:${port}`)等於讓 `url` 能改掉 `port`**:尾端 `/`、路徑、`?`、`#` 都使 `:port` 落到路徑或查詢內,`opt.port` 失效而連預設埠;`?clientId=` 被 mqtt 讀走覆蓋 clientId;沒寫 `//` 之 `'localhost'` 連往主機 `"<port>"`.判定可接受之形式前,先攔 `MqttClient.prototype.connect` 把各種寫法實際得到之 `options`(協定、主機、埠、帳密、路徑、clientId)印出來,不靠讀碼推論.
+- **第三方函式庫之瀏覽器版行為與 Node 不同**:mqtt.js 瀏覽器版對不認得之協定退回 WebSocket,只有 `mqtts`、`wss` 保持加密(`ssl`、`tls` 變明文 `ws`).查法:在 Node 設假 `window`/`document` 後載入其 `dist/mqtt.esm.js`,以 `manualConnect: true` 看 `options.protocol`,不連線.
+- **「支援哪些協定」以收訊端驗**:`listen(0)` 之原始 TCP 收訊端只看第一段資料即可分辨 MQTT CONNECT(`0x10`)、TLS 交握(`0x16`)、WebSocket 升級(`GET `),不需憑證與完整伺服器.
+
 ## 測試撰寫經驗
 
 - **舊版驗證法**:`git archive HEAD src package.json` 解到 `./tmp/<夾>/`,於該夾 `npm i --omit=dev` 並釘舊版(`aedes-persistence-level@9.1.2 aedes-persistence@10.2.2 --save-exact`),把新測試與 `test/tools` 複製進去,用本套件之 mocha 直接跑該夾之測試檔,即得「修前」結果(不需 stash/checkout).舊版案例有逾時掛起,須給 `quiet-run --timeout`.

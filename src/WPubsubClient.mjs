@@ -3,12 +3,38 @@ import mqtt from 'mqtt'
 // import mqtt from '../node_modules/mqtt/build/index.js' //nodejs執行時真正入口, 為package.json內main, 因新版import模組無法識別.js會再另外補.js, 以及相對路徑無法識別問題, 故須改用此格式import
 import get from 'lodash-es/get.js'
 import isestr from 'wsemi/src/isestr.mjs'
-import ispint from 'wsemi/src/ispint.mjs'
-import cint from 'wsemi/src/cint.mjs'
+import isstr from 'wsemi/src/isstr.mjs'
+import getOptReader from 'wsemi/src/getOptReader.mjs'
 import j2o from 'wsemi/src/j2o.mjs'
 import evem from 'wsemi/src/evem.mjs'
 import genID from 'wsemi/src/genID.mjs'
 import genPm from 'wsemi/src/genPm.mjs'
+
+
+//protocolsUrl, 本套件支援之連線協定: mqtt.js於Node可建立者(mqtt, tcp為TCP; mqtts, ssl, tls為TLS; ws, wss為WebSocket; 瀏覽器版mqtt.js只有WebSocket, mqtt與tcp走ws, mqtts走wss)
+//其餘協定mqtt.js不報錯而靜默改用其他協定(Node為明文mqtt), 故不收
+let protocolsUrl = ['mqtt', 'mqtts', 'tcp', 'ssl', 'tls', 'ws', 'wss']
+
+
+//chkUrl, 連線目標須恰為<協定>://<主機>(主機為名稱、IPv4或[IPv6]): 埠由opt.port指定, 憑證由opt.token指定
+//本套件以`${url}:${port}`組連線字串, url夾帶路徑、查詢、錨點或尾端斜線會使opt.port失效(改連url內之埠或預設埠)或改變clientId, 夾帶埠則兩埠衝突, 帶帳密會覆蓋opt.token
+//訊息為固定詞彙, 不回顯url(可能含帳密)
+function chkUrl(url) {
+    let m = /^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^/?#]*)([\s\S]*)$/.exec(url)
+    if (m) {
+        let [, protocol, authority, rest] = m
+        if (!protocolsUrl.includes(protocol.toLowerCase())) {
+            throw new Error(`invalid opt.url: must use one of the protocols ${protocolsUrl.join(', ')}`)
+        }
+        if (authority.includes('@')) {
+            throw new Error('invalid opt.url: must not contain user info (use opt.token)')
+        }
+        if (rest === '' && /^(\[[0-9A-Fa-f:.]+\]|[\p{L}\p{M}\p{N}_.-]+)$/u.test(authority)) {
+            return
+        }
+    }
+    throw new Error('invalid opt.url: must be <protocol>://<host> without port, path, query or hash (use opt.port)')
+}
 
 
 /**
@@ -17,12 +43,18 @@ import genPm from 'wsemi/src/genPm.mjs'
  * `subscribe`、`unsubscribe`、`publish` 於尚未上線（含斷線重連期間）呼叫時會等待上線：已上線則立即執行，否則於 `connect` 事件發生當下繼續（事件驅動，無輪詢延遲）；
  * 最久等待 201 秒，仍未上線則 reject 固定字串 `'exceeded attemptNum'`。
  *
+ * opt須為一般物件(原型為Object.prototype或null), 只讀其自有屬性; 一般之鍵給了而無效即改用預設(opt.debug為true時另輸出警告, 不含傳入之值).
+ * 連線目標(opt.url, opt.port)與憑證(opt.token)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於任何連線.
+ *
  * @param {Object} [opt={}] - 設定選項
- * @param {String} [opt.url='mqtt://localhost'] - MQTT broker 連線 URL
- * @param {Number} [opt.port=8080] - Broker 連線 port
- * @param {String} [opt.token=''] - 連線時用來驗證的 Token
- * @param {String} [opt.clientId] - 指定 Client ID，若未指定則自動產生
- * @param {Number} [opt.timeReconnect=2000] - 斷線後重新連線的間隔時間（毫秒）
+ * @param {String} [opt.url='mqtt://localhost'] - MQTT broker 連線 URL, 須恰為<協定>://<主機>(主機為名稱、IPv4或[IPv6]), 協定限 mqtt、mqtts、tcp、ssl、tls、ws、wss(瀏覽器端實際以WebSocket連線: mqtts、ssl、tls、wss加密, 其餘不加密), 不得帶帳密、埠、路徑、查詢或錨點; 給了而無效即拒絕建構
+ * @param {Number|String} [opt.port=8080] - Broker 連線 port, 整數1~65535(可為數字字串), 給了而無效即拒絕建構
+ * @param {String} [opt.token=''] - 連線時用來驗證的 Token, 字串(空字串代表不帶憑證), 給了而非字串即拒絕建構
+ * @param {String} [opt.clientId] - 指定 Client ID(非空字串)，未給或無效則自動產生
+ * @param {Number|String} [opt.timeReconnect=2000] - 斷線後重新連線的間隔時間（毫秒）, 整數1~2147483647, 無效者改用預設 2000
+ * @param {Boolean} [opt.debug=false] - 是否於一般之鍵改用預設時輸出警告
+ * @param {Function} [opt.funLog] - 警告輸出函數, 僅opt.debug為true時有作用, 未給則用console.warn
+ * @throws {Error} opt本身非一般物件、opt.url、opt.port或opt.token給了而無效
  * @returns {Object} - 傳回一個具有 `subscribe`、`unsubscribe`、`publish`、`clear` 方法的事件物件
  * @example
  *
@@ -124,40 +156,28 @@ function WPubsubClient(opt = {}) {
     //keyMsg
     let keyMsg = '__msg__'
 
-    //url
-    let url = get(opt, 'url')
-    if (!isestr(url)) {
-        url = 'mqtt://localhost'
-    }
+    //rd, opt之讀取(opt須為一般物件、只讀自有屬性且每鍵只取一次), 全部檢測先於任何副作用(連線)
+    //一般之鍵給了而無效即改用預設; 連線目標(url, port)與憑證(token)以嚴格讀取, 給了而無效即拋錯拒絕建構
+    let rd = getOptReader('w-pubsub WPubsubClient', opt)
 
-    //port
-    let port = get(opt, 'port')
-    if (!ispint(port)) {
-        port = 8080
-    }
-    port = cint(port)
+    //url, 連線目標, 給了而無效即拒絕建構(改用預設會使憑證與訊息靜默送往localhost)
+    let url = rd.strict('url', 'mqtt://localhost', isestr, 'a non-empty string')
+    chkUrl(url)
 
-    //token
-    let token = get(opt, 'token')
-    if (!isestr(token)) {
-        token = ''
-    }
+    //port, 連線目標, 給了而無效即拒絕建構(改用預設會使憑證與訊息送往另一埠)
+    let port = rd.strictInt('port', 8080, { use: 'port' }, 'an integer from 1 to 65535')
+
+    //token, 憑證, 給了而非字串即拒絕建構(空字串為合法值, 代表不帶憑證)
+    let token = rd.strict('token', '', isstr, 'a string')
 
     //clientId
-    let clientId = get(opt, 'clientId')
-    if (!isestr(clientId)) {
-        clientId = `cl-${genID()}`
-    }
+    let clientId = rd('clientId', '', isestr, 'a non-empty string', 'a random id') || `cl-${genID()}`
 
-    //timeReconnect
-    let timeReconnect = get(opt, 'timeReconnect')
-    if (!ispint(timeReconnect)) {
-        timeReconnect = 2000
-    }
-    timeReconnect = cint(timeReconnect)
+    //timeReconnect, 上限為計時器毫秒上限(超過者Node視為1ms)
+    let timeReconnect = rd.int('timeReconnect', 2000, { min: 1, max: 2147483647 }, 'an integer from 1 to 2147483647')
 
-    //urlBroker
-    let urlBroker = `${url}:${port}`
+    //urlBroker, ssl與tls改以mqtts交給mqtt.js: Node上三者為同一TLS傳輸; 瀏覽器版mqtt.js只認mqtts與wss為加密, ssl、tls會退回明文ws
+    let urlBroker = `${url.replace(/^(ssl|tls):/i, 'mqtts:')}:${port}`
 
     //client
     let client = mqtt.connect(urlBroker, {

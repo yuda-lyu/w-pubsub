@@ -3,15 +3,37 @@ import aedesPersistenceLevel from 'aedes-persistence-level'
 import net from 'net'
 import { Level } from 'level'
 import get from 'lodash-es/get.js'
-import size from 'lodash-es/size.js'
 import isestr from 'wsemi/src/isestr.mjs'
 import iseobj from 'wsemi/src/iseobj.mjs'
-import ispint from 'wsemi/src/ispint.mjs'
-import isearr from 'wsemi/src/isearr.mjs'
+import getOptReader from 'wsemi/src/getOptReader.mjs'
 import cstr from 'wsemi/src/cstr.mjs'
-import cint from 'wsemi/src/cint.mjs'
 import j2o from 'wsemi/src/j2o.mjs'
 import evem from 'wsemi/src/evem.mjs'
+
+
+//copyTokens, 逐元素檢測token白名單(須全為非空字串, 稀疏陣列之缺漏位置亦不合), 回傳檢測當下之副本; 不合者拋固定訊息(只帶索引, 不帶值)
+function copyTokens(tokens) {
+    let out = []
+    let iBad = -1
+    try {
+        let n = tokens.length
+        for (let i = 0; i < n; i++) {
+            let t = tokens[i]
+            if (!isestr(t)) {
+                iBad = i
+                break
+            }
+            out.push(t)
+        }
+    }
+    catch (err) {
+        throw new Error('invalid opt.tokens: must be a readable array')
+    }
+    if (iBad >= 0) {
+        throw new Error(`invalid opt.tokens[${iBad}]: must be a non-empty string`)
+    }
+    return out
+}
 
 
 /**
@@ -20,10 +42,14 @@ import evem from 'wsemi/src/evem.mjs'
  * 建構為同步, 內部非同步啟動 aedes broker(須Node.js 20以上); 埠於建構時即開始監聽, 連線待broker就緒才處理.
  * broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clear()依序關閉broker, server與LevelDB.
  *
+ * opt須為一般物件(原型為Object.prototype或null), 只讀其自有屬性.
+ * 各鍵(監聽埠opt.port、寫入目標opt.storage、安全相關opt.tokens)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於開啟資料庫與監聽.
+ *
  * @param {Object} [opt={}] - 設定參數物件
- * @param {Number} [opt.port=8080] - 要監聽的 TCP 連接埠 (預設 8080)
- * @param {String} [opt.storage='./_db'] - 持久化資料儲存目錄 (LevelDB 路徑)
- * @param {Array} [opt.tokens=[]] - 可接受的連線 token 列表，若為空則允許所有連線
+ * @param {Number|String} [opt.port=8080] - 要監聽的 TCP 連接埠, 整數1~65535(可為數字字串), 給了而無效即拒絕建構
+ * @param {String} [opt.storage='./_db'] - 持久化資料儲存目錄 (LevelDB 路徑), 非空字串, 給了而無效即拒絕建構
+ * @param {Array} [opt.tokens=[]] - 可接受的連線 token 列表(非空字串之陣列)；未給或空陣列則允許所有連線；給了而非非空字串之陣列(如字串、['']、[undefined])即拒絕建構；白名單與是否驗證於建構時定案, 其後改寫該陣列不影響
+ * @throws {Error} opt本身非一般物件、opt.port、opt.storage或opt.tokens給了而無效
  * @returns {Object} - Aedes broker 實例物件
  * @example
  *
@@ -100,25 +126,19 @@ function WPubsubServer(opt = {}) {
     //keyMsg
     let keyMsg = '__msg__'
 
-    //port
-    let port = get(opt, 'port')
-    if (!ispint(port)) {
-        port = 8080
-    }
-    port = cint(port)
+    //rd, opt之讀取(opt須為一般物件、只讀自有屬性且每鍵只取一次), 全部檢測先於任何副作用(開啟資料庫、監聽)
+    //各鍵皆決定服務開在何處、寫入何處或誰可連線, 以嚴格讀取, 給了而無效即拋錯拒絕建構
+    let rd = getOptReader('w-pubsub WPubsubServer', opt)
 
-    //storage
-    let storage = get(opt, 'storage')
-    if (!isestr(storage)) {
-        storage = './_db' //LevelDB路徑
-    }
+    //port, 監聽埠, 給了而無效即拒絕建構(改用預設會使服務開在另一埠)
+    let port = rd.strictInt('port', 8080, { use: 'port' }, 'an integer from 1 to 65535')
 
-    //tokens
-    let tokens = get(opt, 'tokens')
-    if (!isearr(tokens)) {
-        tokens = []
-    }
-    let stTokens = new Set(tokens) //可用的合法 Token 列表
+    //storage, 寫入目標, 給了而非非空字串即拒絕建構(改用預設會使持久化資料靜默寫往他處)
+    let storage = rd.strict('storage', './_db', isestr, 'a non-empty string') //LevelDB路徑
+
+    //tokens, 安全相關: 空陣列代表不驗證、全部放行, 故給了而非「非空字串之陣列」即拒絕建構, 不得改用預設
+    //可用的合法 Token 列表取檢測當下之副本, 是否驗證與查詢皆只用此副本(建構後呼叫端改寫其陣列不影響)
+    let stTokens = new Set(copyTokens(rd.strict('tokens', [], Array.isArray, 'an array of non-empty strings')))
 
     //ev
     let ev = evem()
@@ -137,7 +157,7 @@ function WPubsubServer(opt = {}) {
         // console.log('password', password)
 
         //check
-        if (size(tokens) === 0) {
+        if (stTokens.size === 0) {
             return callback(null, true)
         }
 

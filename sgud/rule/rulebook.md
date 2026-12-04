@@ -10,7 +10,7 @@
 
 - 規則:aedes 1.x 移除預設匯出,`aedes(opts)` 會丟錯;持久化 setup 為 async,須 await 啟動完成才可處理連線(遷移指南 `node_modules/aedes/docs/MIGRATION.md`).
 - 盤點:Grep `from 'aedes'` 於 `src/`.
-- 站點全集:`src/WPubsubServer.mjs:1`(`import { Aedes } from 'aedes'`)、`:171` 起 `start()` 內 `await Aedes.createBroker(...)`——已套.
+- 站點全集:`src/WPubsubServer.mjs:1`(`import { Aedes } from 'aedes'`)、`:265` 起 `start()` 內 `await Aedes.createBroker(...)`——已套.
 - 判準:`src/` 內無 `import Aedes from 'aedes'`、無 `Aedes(`(不含 `Aedes.createBroker(`)之呼叫.
 
 ### R-ARCH-02 對外維持同步建構;監聽即時、連線延後交給 broker
@@ -55,7 +55,7 @@
 - 逾時語意不變(原 wsemi `waitFun` 預設:最大嘗試次數 200、週期 1000 ms):持續未上線滿 201000 ms 才 reject **字串** `'exceeded attemptNum'`(不是 Error);200999 ms 時仍等待.斷線重連期間(`online` 已被 `close`/`offline`/`end` 事件設為 false)呼叫者與連線前呼叫者相同,於重連成功之 `connect` 事件繼續.`clear()` 後仍在等待者與修前相同,等到逾時才 reject(不另喚醒).
 - why:修前以 `waitFun` 每秒輪詢,connect 前呼叫時首次完成被量化為 1 秒之倍數(實測 connect 72 ms、`subscribe` 1056 ms;`publish` 1007 ms、`unsubscribe` 1017 ms),使時序類測試之餘裕只剩數十毫秒.修後同探測 connect 後 1~5 ms 完成.
 - 盤點:Grep `import waitFun`、`waitFun\(` 於 `src/WPubsubClient.mjs`(須 0);Grep `await waitOnline\(\)`(須 3 處:`subscribe`、`unsubscribe`、`publish`,各在動作之前);Grep `ev.emit\(keyOnline\)` 須恰 1 處且在 `ev.emit\('connect'\)` 之前.
-- 站點:`src/WPubsubClient.mjs:177-203`(`keyOnline`、`timeWaitOnline`、`waitOnline`)、`:209`(喚醒)、`:230,256,279`(三個呼叫點).
+- 站點:`src/WPubsubClient.mjs:197-223`(`keyOnline`、`timeWaitOnline`、`waitOnline`)、`:229`(喚醒)、`:250,276,299`(三個呼叫點).
 - 測試:`test/api-client-online.test.mjs`——02a(connect 前呼叫三種操作,假時鐘凍結 `setInterval` 不 tick 仍於 connect 後完成;修前紅=逾時懸置)、02b(已 online 不掛監聽)、02c(三種操作各 2 個並行等待者全部喚醒且仍可收訊)、02d(完成後內部監聽歸零、使用者 `connect` 監聽數不變、逾時計時器皆已清除)、02e(逾時語意:200999 ms 仍等待、201000 ms reject `'exceeded attemptNum'`;**修前亦綠**,證語意不變)、02h(逾時前監聽仍在、逾時後移除,三種操作)、02f(斷線重連期間呼叫須待重連成功;修前亦綠)、02i(斷線期間每個呼叫一個監聽、重連後歸零)、02g(移除全部 `connect` 監聽器後等待者仍完成).白箱處(`listenerCount('__online__')`)為本測試所依之內部事件名,改名須同改.變異(`./tmp` 鏡像,M1~M11 皆轉紅,M12 為等價):刪除已 online 之立即返回→02b、02c 紅;只讓第一個等待者掛監聽或只喚醒第一個→02c、02d、02f、02h、02i 紅;喚醒後不移除監聽→02c、02d、02i 紅;喚醒後不清計時器→僅 02d 紅;逾時字串、上限 ±1 週期→02e、02h 紅;逾時不移除監聽→僅 02h 紅;等待者改掛對外 `connect`→02g 等紅;不發內部事件→02a 等紅;M12(喚醒後 `removeAllListeners`)等價(各監聽器已於喚醒時自行移除).
 
 ### R-BROKER-05 連續發布之 QoS1/2 訊息不得因持久化寫入較慢而遺失;真正重複者仍須去重(2026-12-02 新增,依賴 aedes 1.2.0 之缺陷以套件內緩解處理)
@@ -67,6 +67,65 @@
 - 盤點:Grep `preConnect` 於 `src/`(須 `createBroker` 傳入);Grep `duplicates` 於 `src/`(僅 `protectDedupe` 內).
 - 測試:`test/api-broker-order.test.mjs`(測試替身令持久化寫入變慢,以柵欄訊息判定有無遺失,不等時間):05a(QoS1、QoS2 各一:第 1 則延遲 300 ms,兩則皆收到)、05b(QoS1 連發 30 則,延遲依計數 0~160 ms 循環使相互超車,30 則各收到 1 次)、05c(重疊訂閱只送達 1 次)、05d(QoS0 降級給 QoS1 與 QoS0 訂閱者各 1 次)、05e(9000 則經重疊訂閱各 1 次,觸發集合修剪).變異:移除緩解(等同修前)05a-QoS1、05b 紅;停用去重或讓重複放行 05c 紅;拿掉再呼叫保護 05d 紅;修剪條件錯誤 05e 紅.
 - 因此 `test/api-proto-key.test.mjs` R-CLIENT-01 等不以「收到之總筆數」或「自己發布之回送」為同步點,逐項等待所斷言之訊息.
+
+## 一之二、程式規則(opt 檢測、服務調用與 console;2026-12-04 新增,ps894)
+
+### R-OPT-01 `WPubsubServer` 之安全相關與寫入目標 opt 給了而無效即拒絕建構
+
+- 規則:opt 一律經 wsemi `getOptReader` 讀(須一般物件、只讀自有屬性、每鍵一次),全部檢測先於任何副作用(`new Level`、`listen`).`port`(監聽埠,`rd.strictInt` `{ use: 'port' }`)、`tokens`(安全:空陣列＝不驗證)、`storage`(持久化寫入目標)用嚴格讀取,給了而無效即同步 `throw`(非一般物件之 opt 亦拒).`tokens` 之元素由 `copyTokens` 逐一驗(非空原始字串;稀疏位置不合),集合 `stTokens` 取檢測當下之副本,`authenticate` 之「是否驗證」(`stTokens.size === 0`)與查詢皆只用此副本,不得讀呼叫端之陣列.**不得**改回「讀不到／型別不對即當成未給」——預設 `[]` 代表全部放行(修前 `tokens: 'abc'`、`['']`、`[undefined]`、`123` 皆全部放行,實測).
+- 維持之行為(不得改變):`tokens` 未給、`undefined`、`null`、`[]` 皆允許所有連線;建構時白名單為空者其後呼叫端改寫該陣列亦不影響.
+- 2026-12-04 收嚴:建構時非空者其後清空該陣列仍須驗證(修前 `tokens.length = 0` 即全部放行;外審指出,實測屬實).
+- 訊息(固定詞彙、不帶值):`invalid opt: must be a readable object`、`invalid opt.tokens: must be an array of non-empty strings`、`invalid opt.tokens[i]: must be a non-empty string`、`invalid opt.tokens: must be a readable array`、`invalid opt.storage: must be a non-empty string`.
+- 盤點:Grep `get\(opt` 於 `src/`(須 0);Grep `rd\.strict\(` 於 `src/`(server 2 處:`storage`、`tokens`;client 2 處:`url`、`token`);Grep `rd\.strictInt\(` 於 `src/`(須 2:兩處 `port`);Grep `getOptReader\(` 於 `src/`(須 2:server、client).
+- 站點:`src/WPubsubServer.mjs` `copyTokens`、`getOptReader`/`rd.strict` 段、`authenticate`.
+- 測試:`test/api-opt.test.mjs` R-OPT-01a(20 種無效 `tokens`)、01b(opt 非一般物件、`tokens` 存取器拋錯)、01c(未給/`undefined`/`null`/`[]` 放行)、01d(白名單)、01e(建構時 `[]` 其後改寫)、01f(建構時非空、其後清空)、02a(`storage`);無效案另斷言不開啟資料庫(攔 `Level.prototype.open`)、不監聽.
+
+### R-OPT-02 全部 opt 鍵之讀法(全集與判定)
+
+| 入口 | 鍵 | 讀法 | 無效時 | 判定 |
+|---|---|---|---|---|
+| server | `tokens` | `rd.strict`＋`copyTokens` | 拒絕建構 | 安全相關(已套) |
+| server | `storage` | `rd.strict`,非空字串 | 拒絕建構 | 寫入目標(已套) |
+| server | `port` | `rd.strictInt` `use:'port'` | 拒絕建構 | 決定服務開在何處(主控 2026-12-04 裁示,K3 例外;已套) |
+| client | `url` | `rd.strict`＋`chkUrl`(R-OPT-04) | 拒絕建構 | 安全相關:憑證與訊息送往處;改預設會靜默改連 localhost(已套) |
+| client | `token` | `rd.strict`,字串(`''` 有效) | 拒絕建構 | 安全相關:憑證(已套) |
+| client | `port` | `rd.strictInt` `use:'port'` | 拒絕建構 | 決定憑證送往何處(主控裁示;已套) |
+| client | `clientId` | `rd`,非空字串 | 自動產生 | 刻意不套:工作階段識別,不決定連線位置,本套件伺服端亦不以之授權 |
+| client | `timeReconnect` | `rd.int` 1~2147483647 | 改 2000 | 刻意不套:只影響重連間隔(超過上限者 Node 以 1 ms 重連,故設上限) |
+| server、client | `debug`、`funLog` | `getOptReader` 內建 | 視為未給 | 警告出口,固定詞彙不帶值;server 無寬鬆鍵故無警告 |
+| `WPubsubClientComu` | `opt` 整份 | 原樣交給 `WPubsubClient` | 依上 | 不另讀 |
+| `WPubsubClientComu` | `serviceName`、`funcs`(位置參數,非 opt) | `isestr`/`isearr` | `'[empty]'`/`[]` | 刻意不套:設計為「允許只當 client 調用」,與驗證無關 |
+
+- 非一般物件之 `opt`(類別實例、原型帶設定、`Map` 等)自 2026-12-04 起於兩建構子一律拒絕(因各有 strict 鍵);修前以 `lodash get` 讀(含繼承屬性).
+- worker 版:引數經結構化複製傳入 worker(類別實例變一般物件而被接受、函數如 `funLog` 於主執行緒拋 `DataCloneError`);建構於 worker 內拋出時,主執行緒收 `error` 事件(訊息同上),其後呼叫以同一訊息 reject(實測,試建之 `w-pubsub-client.wk.umd.js`).
+- 測試:`test/api-opt.test.mjs` R-OPT-02b(server port 有效值與未給/null)、02c(client 寬鬆鍵之 `opt.debug` 警告、不帶值)、03a(client `url`/`token`)、03b(client opt 非一般物件)、03c(client 有效值與 port 未給/null,以實際 TCP 連線目標驗)、03d(`timeReconnect` 上限)、04a/04b(兩建構子之無效 `port`,15 種)、05a~f(R-OPT-04).
+- 變異(30 項皆殺):`tokens`/`storage`/`url`/`token`/兩處 `port` 改寬鬆讀取、拿掉元素檢測或索引、拿掉埠範圍或 `timeReconnect` 上限、改 `timeReconnect` 預設、opt 先展開再讀、白名單判定恆真、是否驗證改讀呼叫端原陣列、檢測前開啟資料庫、`chkUrl` 各檢查逐項拿掉、不改寫 `ssl`/`tls`.
+
+### R-OPT-04 client 之 `opt.url` 須恰為 `<協定>://<主機>`(2026-12-04,ps894b)
+
+- 規則:協定限 `mqtt`、`mqtts`、`tcp`、`ssl`、`tls`、`ws`、`wss`(不分大小寫);主機為名稱(含 Unicode 字母、數字、`.`、`-`、`_`)、IPv4 或 `[IPv6]`;不得帶帳密、埠、路徑(含尾端 `/`)、查詢、錨點、空白.檢查先於任何連線,訊息固定詞彙不回顯 url:`… must use one of the protocols …`、`… must not contain user info (use opt.token)`、`… must be <protocol>://<host> without port, path, query or hash (use opt.port)`.連線字串中 `ssl`/`tls` 改寫為 `mqtts`.
+- why(實測,mqtt 5.16.1,本套件以 `${url}:${port}` 組字串):不認得之協定(`ftp`、`http`、`wx`)靜默改明文 `mqtt`;`user:pass@` 覆蓋 `opt.token`;只夾帶埠者被忽略或變形(`ws://h:9001` 路徑成 `/:9001`);尾端 `/`、路徑、`?`、`#` 使 `opt.port` 失效,改連 url 內之埠、無者連 1883(ws 連 80);`?clientId=` 覆蓋 clientId;無 `//` 之 `'localhost'` 連往主機 `"<port>"`.瀏覽器版 mqtt.js 只認 `mqtts`、`wss` 為加密,`ssl://`、`tls://` 退回明文 `ws`(以其 `dist/mqtt.esm.js` 加 `manualConnect` 實測).
+- 協定清單依據:mqtt.js 於 Node 註冊 `ws`、`wss`、`mqtt`、`tcp`、`ssl`、`tls`、`mqtts`(`mqtt/build/lib/connect/index.js` `protocols`);小程式用之 `wx`、`ali` 系不收;`+unix` 與 `host:port` 組法不相容,不收.升 mqtt 時須重核此清單與瀏覽器版之安全協定清單.
+- 盤點:Grep `protocolsUrl|chkUrl\(url\)` 於 `src/WPubsubClient.mjs`(清單 1 處、呼叫 1 處且在 `rd.strict('url'` 之後、`mqtt.connect` 之前);Grep `urlBroker` 須含 `ssl|tls` 改寫.
+- 測試:R-OPT-05a(協定)、05b(帳密;訊息不含帳密)、05c(形式 18 種)、05d(有效寫法連往其主機與 `opt.port`)、05e(7 種協定各以其傳輸方式抵達本機收訊端:`mqtt`/`tcp` 送含 token 之 CONNECT、`mqtts`/`ssl`/`tls`/`wss` 送 TLS 交握、`ws` 送升級請求)、05f(`ssl`/`tls` 交給 mqtt 為 `mqtts`).
+- 範圍外:`ws` 路徑(如 `ws://host/mqtt`)不支援(修前路徑會被併上 `:port` 而變形);需要時另以新鍵設計.
+
+### R-COMU-02 `funcs` 為空時不訂閱任何主題
+
+- 規則:`procSubscribe` 以 `Array.isArray` 判是否為陣列(不得用 wsemi `isearr`:空陣列之 `isearr` 為 false,會包成 `[[]]` 而呼叫 `subscribe([])`,印出 `Invalid topic empty_topic_list`).`funcs` 入口之 `isearr` 判定無此問題(`[]`、`['']` 皆得 `[]`),維持.
+- 盤點:Grep `Array.isArray` 於 `src/WPubsubClientComu.mjs`(須 1,位於 `procSubscribe`).
+- 測試:`test/api-opt.test.mjs` R-COMU-02(`[]`、`['']`、未給、字串;記錄 `MqttClient.prototype.subscribe` 之引數只見探針、server 端只見探針訂閱,仍可調用他人服務).
+
+### R-COMU-03 服務端之 reject 值原樣傳回調用端(`pmConvertResolve` 刻意不套)
+
+- 規則:`procInput` 以 `.then`/`.catch` 組 `{ state: 'success' | 'error', msg }`,**不改用** wsemi `pmConvertResolve`:拒絕值來自使用端之 `procFun`(外部值),該函數會把形似 `{ reason: 'cancelled' }` 者改判 `state: 'cancelled'`、`msg: ''`(其說明亦明載外部值勿以它分類),而調用端 `procOutput` 只認 `success`/`error`,`cancelled` 落入 `invalid state`,`reqServiceFunc` 永不返回.
+- 測試:`test/api-opt.test.mjs` R-COMU-03(含 `{ reason: 'cancelled', code: 7 }`、字串、`0`、`null`);直接套 `pmConvertResolve` 之變異此案紅(10 秒防懸置).
+
+### R-LOG-01 console 之輸出不含連線憑證
+
+- 規則:`src/` 之 `console.log` 不得輸出 `opt.token`、含帳密之 `opt.url` 或連線 options.現有站點(判定:皆不輸出,故未套遮罩):`WPubsubClientComu.mjs:106`(subscribe 錯誤,mqtt 之 Error 不帶連線 options)、`:116`、`:288`、`:294`、`:324`(內部處理之錯誤,固定詞彙或含訊息之 `mode`)、`:270`、`:271`(無法辨識之回應 `out`/`state`,屬服務回應內容,非本套件之憑證)、`:210`(回應發布失敗);`WPubsubClient.mjs:334`、`WPubsubServer.mjs:308`(訊息解析錯誤).範圍外:以環境變數 `DEBUG` 開啟第三方 `mqtt`/`mqtt-packet` 之除錯輸出時會含 token(其函式庫行為).`url` 帶帳密者已於建構時拒絕(R-OPT-04).
+- 盤點:Grep `^\s*console\.log\(` 於 `src/`(不含 JSDoc 範例與註解),站點須恰為上列 10 處(2026-12-04).
+- 測試:`test/api-opt.test.mjs` R-LOG-01(訂閱失敗、無效訊息、連線被拒,輸出皆不含 token).
 
 ## 二、測試規則(由規格產出之測試項目)
 
@@ -88,6 +147,7 @@
 | R-COMU-01a/b | 見 R-COMU-01 | `test/api-comu.test.mjs` |
 | R-CLIENT-02a~i | 見 R-CLIENT-02(connect 前呼叫之完成不受輪詢量化、已 online 不等待、多等待者全喚醒、無洩漏、逾時語意不變、斷線重連期間、不依賴使用者之 connect 監聽器) | `test/api-client-online.test.mjs` |
 | R-BROKER-05a/b/c/d/e | 見 R-BROKER-05(連續發布超車不遺失、重疊訂閱不重複、QoS0 降級、大量訊息) | `test/api-broker-order.test.mjs` |
+| R-OPT-01a~f、02a~c、03a~d、04a~b、05a~f、R-COMU-02、R-COMU-03、R-LOG-01 | 見上列各條(opt 檢測與拒絕建構、無副作用、放行行為不變、`funcs` 空、reject 值傳遞、console 不含憑證) | `test/api-opt.test.mjs` |
 | (既有)事件序列 | server/client 事件之整體序列(`pubsub.test.mjs`)與服務調用(`pubsub_comu.test.mjs`);各含一個「broker 啟動延遲 3500 ms(持久化 setup 注入延遲)」之負載模擬變體,事件序列須不變 | `test/pubsub.test.mjs`、`test/pubsub_comu.test.mjs` |
 
 ### 埠與資料夾分配(固定,≥ 8000,各測試檔不同)
@@ -103,6 +163,7 @@
 | `api-comu.test.mjs` | 8770 | `test/_tmp/api-comu/db` |
 | `api-broker-order.test.mjs` | 8771 | `test/_tmp/api-broker-order/db` |
 | `api-client-online.test.mjs` | 8772(另以 `listen(0)` 取一個無人監聽之埠供逾時案連不上) | `test/_tmp/api-client-online/db` |
+| `api-opt.test.mjs` | 8773(無效案與超界 port 案攔截 `listen` 不實際監聽;client 連線目標案另攔截 `net.createConnection` 改連 `listen(0)` 取得之無人監聽埠) | `test/_tmp/api-opt/db<n>` |
 
 8766-8769 為探測腳本(`./tmp/`)保留,不入測試.
 
@@ -112,7 +173,7 @@
 |---|---|
 | `src/WPubsubServer.mjs`(broker、持久化、關閉、驗證) | 全部(`npm test`,約 10 秒) |
 | `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部 |
-| `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs`、`api-comu.test.mjs` |
+| `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs`、`api-comu.test.mjs`、`api-opt.test.mjs` |
 | `test/tools/pubsubTestHelper.mjs`(含 `injectPersistenceDelay`) | 全部 |
 | 升級 aedes、aedes-persistence、aedes-persistence-level、mqtt | 全部,另驗 R-ARCH-04 |
 
@@ -129,3 +190,4 @@
 ## 三、破壞性變更紀錄
 
 - 2026-11-09:改用 aedes 1.2.0(原 0.51.3;0.x 無安全公告回補,見 `sgud/exp/experience.md`).對外 API 無簽名變更;須 Node.js ≥ 20(UMD 載入 ESM-only 之 aedes 另須 ≥ 20.19 / 22.12);`clear()` 現在亦關閉資料庫;broker 啟動失敗改發 `broker-error`.詳見 `README.md`〈Upgrade notes〉.
+- 2026-12-04(1.0.87 之後):`WPubsubServer` 之 `tokens`、`storage` 與 `WPubsubClient`/`WPubsubClientComu` 之 `url`、`token` 給了而無效,以及非一般物件之 `opt`,建構即同步拋錯(原靜默改用預設;`tokens` 原型別不對即全部放行).是否驗證與白名單於建構時定案(原清空陣列即全部放行);兩建構子之 `port` 給了而無效即拒絕(原 `0`／非整數取 8080、`'0x10'` 為 16、`70000` 拋 `ERR_SOCKET_BAD_PORT`);client `url` 須恰為 `<協定>://<主機>` 且協定限 7 種、不得帶帳密/埠/路徑/查詢(R-OPT-04);`timeReconnect` 超過 2147483647 改用預設(原退化為 1 ms 重連);`funcs` 為空不再呼叫 `subscribe([])`.詳見 `README.md`〈Breaking changes〉與 R-OPT-01、R-OPT-02、R-OPT-04.
