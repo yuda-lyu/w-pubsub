@@ -1,26 +1,54 @@
 import get from 'lodash-es/get.js'
 import each from 'lodash-es/each.js'
 import isestr from 'wsemi/src/isestr.mjs'
+import isstr from 'wsemi/src/isstr.mjs'
 import isearr from 'wsemi/src/isearr.mjs'
+import isfun from 'wsemi/src/isfun.mjs'
 import ispm from 'wsemi/src/ispm.mjs'
 import genID from 'wsemi/src/genID.mjs'
 import genPm from 'wsemi/src/genPm.mjs'
 import pmSeries from 'wsemi/src/pmSeries.mjs'
+import pmTimeout from 'wsemi/src/pmTimeout.mjs'
+import getOptReader from 'wsemi/src/getOptReader.mjs'
+import maskDiagErr from 'wsemi/src/maskDiagErr.mjs'
+import getDiagSecrets from 'wsemi/src/getDiagSecrets.mjs'
 import WPubsubClient from './WPubsubClient.mjs'
+import chkTopicPub from './chkTopicPub.mjs'
 
 
 /**
  * 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能
+ *
+ * 以 `reqServiceFunc` 調用服務時，輸入、成功值與拒絕值皆以 JSON 傳輸：
+ * 任何深度之 Error 轉為一般物件 `{ name, message, code?, cause?, errors?, ... }`（自有可列舉屬性，不含 `stack`；Error 自定義之 `toJSON` 不採用；呼叫端不會重建 Error 實例）；
+ * 所稱 Error 指真正之錯誤實例（含跨 realm 與 `DOMException`），只具字串 `name`、`message` 之一般物件或類別實例依 JSON 語意傳輸；
+ * 拒絕值整份與任何深度之 Error（含輸入與成功值內者）之憑證（網址帳密、密碼類鍵、broker token）遮成 `***`，其餘一般資料不遮；例外：`DOMException` 等訊息只能經存取器取得者，其訊息不遮。
+ *
+ * `reqServiceFunc(serviceName, func, input, optReq = {})` 回傳 Promise，reject 值為服務端之拒絕值，或下列固定字串：
+ * `'invalid serviceName: must be a non-empty string without + or #'`、`'invalid func: must be a non-empty string without + or #'`、
+ * `'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'`（以上先於任何訂閱與發布）、
+ * `'invalid input: must be serializable to JSON'`、`'invalid result: must be serializable to JSON'`、`'invalid reason: must be serializable to JSON'`、
+ * `'request timeout'`、`'client cleared'`、`'invalid response'`；請求之訂閱或發布失敗則 reject 該錯誤（訂閱失敗者不發布）。
+ * `'invalid response'` 為有等待者之回應形狀不合法（`func` 非非空字串、`mode` 非 `output`，或 `output.state` 非 `success`／`error`；自己請求之 `mode:'input'` 回送會被忽略）。
+ *
+ * 請求預設 300000 毫秒逾時（可由建構 `opt.timeout` 或每次呼叫之 `optReq.timeout` 覆蓋，`0` 表不逾時）；
+ * 逾時只代表呼叫端不再等待，**不取消**服務端之執行（呼叫自身提供之服務而當下離線者，逾時後上線仍會發布）。
+ * `clear()` 會使等待中請求 reject `'client cleared'`，其後之呼叫亦立即以同字串 reject。
+ *
+ * `optReq`：`timeout`（本次呼叫之逾時毫秒數，無效者改用建構值）；`onTrace`（本次呼叫之觀察回調 `(e) => {}`，`e` 為凍結之事件物件 `{ type, ... }`，
+ * 依序為 `start`、`timeout`（僅逾時者）、`settle`，`timeout` 為 `0` 時不呼叫；其拋錯與回傳之 rejection 皆忽略）；
+ * `debug`、`funLog`（本次呼叫之無效值警告，同建構之同名選項）。
  *
  * @param {String} serviceName - 服務名稱
  * @param {Array} funcs - 函數名稱陣列, 空陣列代表僅調用不提供服務(不訂閱任何主題)
  * @param {Object} [opt={}] - 設定選項, 原樣交給WPubsubClient檢測與使用(檢測規則見其說明; opt.url、opt.port、opt.token給了而無效或opt非一般物件即拒絕建構)
  * @param {String} [opt.url='mqtt://localhost'] - MQTT broker 連線 URL, <協定>://<主機>, 不得帶帳密、埠、路徑、查詢或錨點
  * @param {Number|String} [opt.port=8080] - Broker 連線 port
- * @param {String} [opt.token=''] - 連線時用來驗證的 Token
+ * @param {String} [opt.token=''] - 連線時用來驗證的 Token(亦用於遮罩拒絕值內之憑證)
+ * @param {Number|String} [opt.timeout=300000] - 服務調用之預設逾時毫秒數, 整數0~2147483647, 0代表不逾時, 無效者改用預設
  * @param {String} [opt.clientId] - 指定 Client ID，若未指定則自動產生
  * @param {Number|String} [opt.timeReconnect=2000] - 斷線後重新連線的間隔時間（毫秒）
- * @returns {Object} - 傳回一個具有 `subscribe`、`unsubscribe`、`publish`、`clear` 方法的事件物件
+ * @returns {Object} - 傳回一個具有 `subscribe`、`unsubscribe`、`publish`、`reqServiceFunc`、`clear` 方法的事件物件
  * @example
  *
  * import WPubsubClientComu from './src/WPubsubClientComu.mjs'
@@ -83,8 +111,124 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
     //kpPm
     let kpPm = {}
 
+    //bCleared
+    let bCleared = false
+
     //wpc
     let wpc = new WPubsubClient(opt)
+
+    //rd, 本層之opt讀取(opt.timeout與opt.token; 一般鍵無效改用預設, opt.debug時警告)
+    let rd = getOptReader('w-pubsub WPubsubClientComu', opt)
+    let timeoutDefault = rd.int('timeout', 300000, { use: 'timer' }, 'an integer from 0 to 2147483647')
+    let token = rd('token', '', isstr, 'a string', '\'\'')
+
+    //secrets, 拒絕值遮罩所用之憑證(網址帳密另由maskDiagErr之內建樣式處理)
+    let secrets = getDiagSecrets({ values: [token] })
+
+    //pickErrBase, 錯誤之基本欄位(只取字串或有限數, 不含stack與其他可能不可序列化之屬性)
+    let pickErrBase = (e) => {
+        let o = {}
+        let name = e.name
+        if (typeof name === 'string') {
+            o.name = name
+        }
+        let message = e.message
+        if (typeof message === 'string') {
+            o.message = message
+        }
+        let code = e.code
+        if (typeof code === 'string' || (typeof code === 'number' && Number.isFinite(code))) {
+            o.code = code
+        }
+        return o
+    }
+
+    //isRealError, 真正之錯誤實例(含跨realm與DOMException); 只具字串name、message之一般物件或類別實例不算, 依JSON語意處理
+    let isRealError = (v) => {
+        if (v instanceof Error) {
+            return true
+        }
+        let tag = Object.prototype.toString.call(v)
+        return tag === '[object Error]' || tag === '[object DOMException]'
+    }
+
+    //errToObj, Error轉一般物件: 自有可列舉屬性(排除stack)再補name、message、code、cause、errors
+    let errToObj = (e) => {
+        let o = {}
+        let ks = Object.keys(e)
+        for (let k of ks) {
+            if (k === 'stack') {
+                continue
+            }
+            o[k] = e[k]
+        }
+        let name = e.name
+        if (typeof name === 'string') {
+            o.name = name
+        }
+        let message = e.message
+        if (typeof message === 'string') {
+            o.message = message
+        }
+        let code = e.code
+        if (code !== undefined) {
+            o.code = code
+        }
+        let cause = e.cause
+        if (cause !== undefined) {
+            o.cause = cause
+        }
+        let errors = e.errors
+        if (errors !== undefined) {
+            o.errors = errors
+        }
+        return o
+    }
+
+    //toWire, 轉為JSON可表示之值: 任何深度之Error經遮罩後轉一般物件, 其餘依JSON語意
+    let toWire = (v) => {
+        //seen, 已轉換之Error(含其遮罩副本) → 一般物件: 同一Error回同一物件, 指回祖先之循環(如e.cause=e)即由JSON.stringify偵測而拋錯;
+        //不得靠遞迴到堆疊溢位: 溢位可能發生於maskDiagErr內部而被其吞掉, 送出截斷之巢狀內容, 結果不定
+        let seen = new Map()
+        let s = JSON.stringify(v, function(k, x) {
+            //x為toJSON套用後之值: 原值為Error者仍以原值處理(Error自定義之toJSON〔如AxiosError〕不得繞過遮罩與不傳stack)
+            let o = this[k]
+            let e = isRealError(o) ? o : x
+            if (isRealError(e)) {
+                let r = seen.get(e)
+                if (r === undefined) {
+                    let m = maskDiagErr(e, secrets)
+                    r = errToObj(m)
+                    seen.set(e, r)
+                    seen.set(m, r)
+                }
+                return r
+            }
+            return x
+        })
+        return s === undefined ? undefined : JSON.parse(s)
+    }
+
+    //encodeOutput, 服務端之輸出編碼: 拒絕值整份遮罩; 不可序列化者回固定訊息(成功改回報失敗)
+    let encodeOutput = (state, v, func) => {
+        try {
+            let m = state === 'error' ? maskDiagErr(v, secrets) : v
+            return { state, msg: toWire(m) }
+        }
+        catch (err) {}
+        console.log(`procInput output of func[${func}] is not serializable to JSON`)
+        if (state === 'success') {
+            return { state: 'error', msg: 'invalid result: must be serializable to JSON' }
+        }
+        try {
+            let m = maskDiagErr(v, secrets)
+            if (isRealError(m)) {
+                return { state, msg: toWire(pickErrBase(m)) }
+            }
+        }
+        catch (err) {}
+        return { state, msg: 'invalid reason: must be serializable to JSON' }
+    }
 
     //procSubscribe
     let procSubscribe = async(topics) => {
@@ -142,7 +286,7 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         //mode
         let mode = get(message, 'mode', '')
         if (mode !== 'input' && mode !== 'output') {
-            throw new Error(`invalid mode[${mode}]`)
+            throw new Error(`invalid mode`)
         }
         if (mode !== 'input') {
             return
@@ -172,6 +316,9 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
             return r
         }
 
+        //funcLocal, 本服務之func名稱(由topic查得); 供記錄用, 不得以線上傳入之func寫入console
+        let funcLocal = get(kpTopic, topic, '')
+
         //stmg
         let stmg = null
         // console.log('procInput core...', topic, message)
@@ -181,10 +328,7 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
                     func,
                     id,
                     mode: 'output',
-                    output: {
-                        state: 'success',
-                        msg: res,
-                    },
+                    output: encodeOutput('success', res, funcLocal),
                 }
             })
             .catch((err) => {
@@ -192,10 +336,7 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
                     func,
                     id,
                     mode: 'output',
-                    output: {
-                        state: 'error',
-                        msg: err,
-                    },
+                    output: encodeOutput('error', err, funcLocal),
                 }
             })
         // console.log('procInput core done', topic, message)
@@ -223,6 +364,36 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
             throw new Error(`invalid id`)
         }
 
+        //pm, 先以id查等待者
+        let pm = get(kpPm, id, null)
+        let bWaiter = ispm(pm)
+
+        //mode
+        let mode = get(message, 'mode', '')
+
+        //有等待者: mode為input者為自己請求之回送(不得reject自己), 其餘一律了結(不console回應內容、不throw)
+        if (bWaiter) {
+            if (mode === 'input') {
+                return
+            }
+            let func = get(message, 'func', '')
+            let out = get(message, 'output', null)
+            let state = get(out, 'state', '')
+            if (!isestr(func) || mode !== 'output' || (state !== 'success' && state !== 'error')) {
+                pm.reject('invalid response')
+                return
+            }
+            let msg = get(out, 'msg', null)
+            if (state === 'success') {
+                pm.resolve(msg)
+            }
+            else {
+                pm.reject(msg)
+            }
+            return
+        }
+
+        //無等待者: 維持現行處理(驗證後非output者忽略; 無效訊息拋出由message處理端記錄)
         //func
         let func = get(message, 'func', '')
         if (!isestr(func)) {
@@ -230,46 +401,8 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         }
 
         //mode
-        let mode = get(message, 'mode', '')
         if (mode !== 'input' && mode !== 'output') {
-            throw new Error(`invalid mode[${mode}]`)
-        }
-        if (mode !== 'output') {
-            return
-        }
-        // console.log('procOutput...', topic, message)
-
-        //pm
-        let pm = get(kpPm, id, null)
-        if (!ispm(pm)) {
-            return
-        }
-
-        //out
-        let out = get(message, 'output', null)
-        // console.log('out', out)
-
-        //state
-        let state = get(out, 'state', '')
-        // console.log('state', state)
-
-        //msg
-        let msg = get(out, 'msg', null)
-        // console.log('msg', msg)
-
-        //resolve or reject
-        if (state === 'success') {
-            // console.log('pm.resolve', msg)
-            pm.resolve(msg)
-        }
-        else if (state === 'error') {
-            // console.log('pm.reject', msg)
-            pm.reject(msg)
-        }
-        else {
-            console.log('out', out)
-            console.log('state', state)
-            throw new Error(`invalid state`)
+            throw new Error(`invalid mode`)
         }
 
         // console.log('procOutput done', topic, message)
@@ -298,9 +431,43 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
 
     })
 
-    //reqServiceFunc
-    let reqServiceFunc = async(serviceName, func, input) => {
+    //reqServiceFunc(serviceName, func, input, optReq = {})
+    //serviceName、func: 非空字串且不含 + 或 #; input: JSON可表示之值(Error會轉一般物件)
+    //optReq.timeout: 本次呼叫之逾時毫秒數(覆蓋opt.timeout, 0不逾時); optReq.onTrace: (e)=>{}, e為凍結之{type, ...}
+    //reject值: 固定字串(invalid serviceName / invalid func / invalid topic / invalid input / invalid result / invalid reason / request timeout / client cleared / invalid response)、訂閱或發布失敗之錯誤, 或服務端之拒絕值(Error轉一般物件、遮憑證)
+    let reqServiceFunc = async(serviceName, func, input, optReq = {}) => {
         // console.log('reqServiceFunc...', serviceName, func, input)
+
+        //必須參數, 先於任何副作用: serviceName、func與組出之topic
+        if (!isestr(serviceName) || serviceName.indexOf('+') >= 0 || serviceName.indexOf('#') >= 0) {
+            return Promise.reject('invalid serviceName: must be a non-empty string without + or #')
+        }
+        if (!isestr(func) || func.indexOf('+') >= 0 || func.indexOf('#') >= 0) {
+            return Promise.reject('invalid func: must be a non-empty string without + or #')
+        }
+        let topic = `${serviceName}:${func}`
+        if (!chkTopicPub(topic)) {
+            return Promise.reject('invalid topic: must be a non-empty string without + or # of at most 65535 bytes')
+        }
+
+        //optReq, 每次呼叫之timeout覆蓋建構值; onTrace觀察回調
+        let rdReq = getOptReader('w-pubsub WPubsubClientComu reqServiceFunc', optReq)
+        let timeout = rdReq.int('timeout', timeoutDefault, { use: 'timer' }, 'an integer from 0 to 2147483647')
+        let onTrace = rdReq('onTrace', null, isfun, 'a function', 'null')
+
+        //input, 先編碼(不可序列化即於訂閱與發布前reject)
+        let inp = null
+        try {
+            inp = toWire(input)
+        }
+        catch (err) {
+            return Promise.reject('invalid input: must be serializable to JSON')
+        }
+
+        //已clear
+        if (bCleared) {
+            return Promise.reject('client cleared')
+        }
 
         //id
         let id = genID()
@@ -310,72 +477,78 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
             func,
             id,
             mode: 'input',
-            input,
-        }
-
-        //topic
-        let topic = `${serviceName}:${func}`
-
-        //procSubscribe, 若請求分析service不是自己提供, 就需要先訂閱才有辦法接收message事件
-        if (!checkTopic(topic)) {
-            // console.log('reqServiceFunc procSubscribe...', topic)
-            await procSubscribe([topic])
-                .catch((err) => {
-                    console.log(err) //已於內部攔截, 預期不會觸發
-                })
-            // console.log('reqServiceFunc procSubscribe done', topic)
+            input: inp,
         }
 
         //pmm, 須於發布前登記: 服務端之回應可能先於publish之確認(QoS 2之PUBCOMP)到達(負載下或服務端即為自己時), 若待發布確認後才登記, 該回應會被視為無等待者而丟棄, 請求將永不返回
         let pmm = genPm()
-        pmm.catch(() => {}) //回應可能於下方await pmm掛上處理前即reject, 先掛上處理以免成為未處理之拒絕(實際之錯誤仍由下方await pmm傳遞)
+        pmm.catch(() => {}) //回應可能於下方await pmm掛上處理前即reject, 先掛上處理以免成為未處理之拒絕(實際之錯誤仍由下方傳遞)
         kpPm[id] = pmm
-        // console.log('save pmm', id, kpPm)
 
-        //publish
-        // console.log('reqServiceFunc publish...', topic, stmg)
-        await wpc.publish(topic, stmg, 2)
-            // .then((res) => {
-            //     console.log(`reqServiceFunc publish topic[${topic}] then`, res)
-            // })
+        //bDone, 逾時或clear後不再發布
+        let bDone = false
+
+        //send
+        let send = async() => {
+            if (!checkTopic(topic)) {
+                //訂閱失敗即拋(不發布), 由send之catch了結等待者
+                await wpc.subscribe(topic, 2)
+            }
+            if (bDone) {
+                return
+            }
+            await wpc.publish(topic, stmg, 2)
+        }
+
+        //timeout, 0代表不逾時(不包pmTimeout)
+        let bTimeout = false
+        let trace = null
+        if (timeout > 0) {
+            trace = (e) => {
+                if (e && e.type === 'timeout') {
+                    bTimeout = true
+                }
+                //回傳值交還wsemi: 使用端回調回傳之rejection由其忽略, 不致成為未處理之拒絕
+                return onTrace ? onTrace(e) : undefined
+            }
+        }
+        let p = timeout > 0 ? pmTimeout(pmm, timeout, { onTrace: trace }) : pmm
+
+        //send
+        send().catch((err) => {
+            pmm.reject(err)
+        })
+
+        //等待請求返回結果; 逾時固定字串, 了結後清等待者(不取消服務端執行、不unsubscribe)
+        return p
             .catch((err) => {
-                // console.log(`reqServiceFunc publish topic[${topic}] catch`, err)
-
-                //reject
-                pmm.reject(err)
-
-            })
-        // console.log('reqServiceFunc publish done', topic, stmg)
-
-        //等待請求返回結果
-        // console.log('reqServiceFunc wait pmm...', topic, stmg)
-        let pm = genPm()
-        await pmm
-            .then((res) => {
-                // console.log('reqServiceFunc transfer pm then', res)
-                pm.resolve(res)
-            })
-            .catch((err) => {
-                // console.log('reqServiceFunc transfer pm catch', err)
-                pm.reject(err)
+                if (bTimeout) {
+                    return Promise.reject('request timeout')
+                }
+                return Promise.reject(err)
             })
             .finally(() => {
-                //脫勾刪除, pmm結束(不論成功或失敗)皆須從kpPm內刪除
-                setTimeout(() => {
-
-                    //delete pmm
-                    delete kpPm[id]
-
-                }, 1)
+                bDone = true
+                delete kpPm[id]
             })
-        // console.log('reqServiceFunc wait pmm done', topic, stmg)
+    }
 
-        // console.log('reqServiceFunc done', serviceName, func)
-        return pm
+    //clear, 先了結等待者再關閉client
+    let clearOrigin = wpc.clear
+    let clear = async() => {
+        bCleared = true
+        for (let id of Object.keys(kpPm)) {
+            let pm = kpPm[id]
+            if (ispm(pm)) {
+                pm.reject('client cleared')
+            }
+        }
+        return clearOrigin()
     }
 
     //save
     wpc.reqServiceFunc = reqServiceFunc
+    wpc.clear = clear
 
     return wpc
 }

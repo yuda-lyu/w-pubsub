@@ -839,7 +839,12 @@ describe('api-opt', function() {
             let pub = await startClientConnected({ port, token, clientId: 'opt-log-pub', timeReconnect: 300 })
             clients.push(pub.wpc)
             await pub.wpc.publish('svc-log:calc', { func: 'calc', id: 'x1', mode: 'bogus' }, 1)
-            await log.waitText('invalid mode[bogus]')
+            await log.waitText('invalid mode')
+            //服務端之procInput與procOutput各記錄一次; 每則訊息恰為invalid mode, 不得附帶或改寫線上之值
+            let modeTexts = log.texts.filter((s) => s.includes('invalid mode'))
+            //captureLog以util.inspect記錄錯誤, 開頭為'[Error: <訊息>]'或'Error: <訊息>\n'
+            assert.ok(modeTexts.every((s) => /^\[?Error: invalid mode(\]|\n)/.test(s)), `訊息須恰為invalid mode: ${modeTexts.join(' | ')}`)
+            assert.ok(!log.texts.some((s) => s.toLowerCase().includes('bogus')), '無效mode之訊息不得回顯值')
 
             //連線被拒: 錯誤由error事件交給使用端
             let ng = startClient({ port, token: `${token}-wrong`, clientId: 'opt-log-ng', timeReconnect: 300 })

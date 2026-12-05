@@ -36,9 +36,9 @@
 
 - 規則:clientId、topic、訊息 `id` 皆由對方決定,若以普通物件(`{}`)為鍵查表,`__proto__`、`constructor` 等會取到原型上之值(GHSA-52qw-whmv-87c5 之同類).須用 `Object.create(null)`、`Map`、`Object.hasOwn`,或查表前有型別/成員守門.
 - 盤點:Grep `kpPm|kpTopic` 於 `src/`;Grep `hasOwnProperty` 於 `src/`(應為 0).
-- 站點全集與判準(2026-11-09):
-  - `src/WPubsubClientComu.mjs:243` `get(kpPm, id, null)`,`id` 為線上輸入——**刻意不套**:查得值後以 `ispm(pm)` 守門,原型上之值非 Promise 即返回,另 `kpPm[id]`(`:332`)與 `delete kpPm[id]`(`:367`)之 `id` 為本地 `genID()`,非線上輸入.
-  - `src/WPubsubClientComu.mjs:155` `get(kpTopic, topic, '')`——**刻意不套**:`:124` 已以 `topics.indexOf(topic)` 守門,`kpTopic` 之寫入(`:72`)鍵為本地 funcs.
+- 站點全集與判準(2026-12-05):
+  - `src/WPubsubClientComu.mjs:368` `get(kpPm, id, null)`,`id` 為線上輸入——**刻意不套**:查得值後以 `ispm(pm)`(`:369`)守門,原型上之值非 Promise 即返回,另 `kpPm[id]`(`:486`)與 `delete kpPm[id]`(`:532`)之 `id` 為本地 `genID()`,非線上輸入.
+  - `src/WPubsubClientComu.mjs:299`、`:320` `get(kpTopic, topic, '')`——**刻意不套**:`:268` 已以 `topics.indexOf(topic)` 守門,`kpTopic` 之寫入(`:100`)鍵為本地 funcs.
   - 測試:`test/api-proto-key.test.mjs` R-CLIENT-01(以 6 個原型名稱為 id 發布 input/output 訊息,服務端照常回應、未誤判、未污染原型).
 
 ### R-COMU-01 `reqServiceFunc` 須於發布前登記等待者(2026-12-02 新增)
@@ -46,7 +46,7 @@
 - 規則:服務端之回應可能先於請求之 `publish` 確認(QoS 2 之 PUBCOMP)到達(負載下 LevelDB 寫入變慢,或被調用之服務即為自己),`procOutput` 以 `kpPm[id]` 找等待者;若等 `publish` 完成後才登記,該回應被視為無等待者而丟棄,請求永不返回.故 `kpPm[id] = pmm` 須在 `wpc.publish` 呼叫**之前**;`pmm` 須先掛一個空 `catch`,避免回應先到且為失敗時(`pmm.reject`)於 `await pmm` 掛上處理前成為未處理之拒絕;`publish` 失敗仍以 `pmm.reject(err)` 傳遞.
 - why:修前於 `.then` 內才登記,實測(PUBCOMP 延後 500 ms)5 秒內 `reqServiceFunc` 無結果,為高負載下之偶發懸置.
 - 盤點:Grep `kpPm\[id\] =` 於 `src/`,須恰 1 處且位於 `wpc.publish(` 之前.
-- 站點:`src/WPubsubClientComu.mjs:330-333`(登記)、`:337`(`publish`)、`:362-370`(settle 後刪除).
+- 站點:`src/WPubsubClientComu.mjs:473-486`(id、pmm、登記)、`:500`(`publish`)、`:530-533`(settle 後刪除).
 - 測試:`test/api-comu.test.mjs` R-COMU-01a(成功回應)、R-COMU-01b(失敗回應且無未處理之拒絕);以事件閘門扣住請求端之 PUBCOMP 直到回應已送達並被處理,修前紅(10 秒防懸置逾時)、修後綠.
 
 ### R-CLIENT-02 `WPubsubClient` 之 `subscribe`/`unsubscribe`/`publish` 等待上線須事件驅動,不輪詢(2026-12-02 新增,ps814;承接 `sgud/feedback/feedback.md` 第 1 列)
@@ -76,7 +76,7 @@
 - 維持之行為(不得改變):`tokens` 未給、`undefined`、`null`、`[]` 皆允許所有連線;建構時白名單為空者其後呼叫端改寫該陣列亦不影響.
 - 2026-12-04 收嚴:建構時非空者其後清空該陣列仍須驗證(修前 `tokens.length = 0` 即全部放行;外審指出,實測屬實).
 - 訊息(固定詞彙、不帶值):`invalid opt: must be a readable object`、`invalid opt.tokens: must be an array of non-empty strings`、`invalid opt.tokens[i]: must be a non-empty string`、`invalid opt.tokens: must be a readable array`、`invalid opt.storage: must be a non-empty string`.
-- 盤點:Grep `get\(opt` 於 `src/`(須 0);Grep `rd\.strict\(` 於 `src/`(server 2 處:`storage`、`tokens`;client 2 處:`url`、`token`);Grep `rd\.strictInt\(` 於 `src/`(須 2:兩處 `port`);Grep `getOptReader\(` 於 `src/`(須 2:server、client).
+- 盤點:Grep `get\(opt` 於 `src/`(須 0);Grep `rd\.strict\(` 於 `src/`(server 2 處:`storage`、`tokens`;client 2 處:`url`、`token`);Grep `rd\.strictInt\(` 於 `src/`(須 2:兩處 `port`);Grep `getOptReader\(` 於 `src/`(須 4:server 1、client 1、`WPubsubClientComu` 2(建構與每次呼叫)).
 - 站點:`src/WPubsubServer.mjs` `copyTokens`、`getOptReader`/`rd.strict` 段、`authenticate`.
 - 測試:`test/api-opt.test.mjs` R-OPT-01a(20 種無效 `tokens`)、01b(opt 非一般物件、`tokens` 存取器拋錯)、01c(未給/`undefined`/`null`/`[]` 放行)、01d(白名單)、01e(建構時 `[]` 其後改寫)、01f(建構時非空、其後清空)、02a(`storage`);無效案另斷言不開啟資料庫(攔 `Level.prototype.open`)、不監聽.
 
@@ -93,8 +93,10 @@
 | client | `clientId` | `rd`,非空字串 | 自動產生 | 刻意不套:工作階段識別,不決定連線位置,本套件伺服端亦不以之授權 |
 | client | `timeReconnect` | `rd.int` 1~2147483647 | 改 2000 | 刻意不套:只影響重連間隔(超過上限者 Node 以 1 ms 重連,故設上限) |
 | server、client | `debug`、`funLog` | `getOptReader` 內建 | 視為未給 | 警告出口,固定詞彙不帶值;server 無寬鬆鍵故無警告 |
-| `WPubsubClientComu` | `opt` 整份 | 原樣交給 `WPubsubClient` | 依上 | 不另讀 |
-| `WPubsubClientComu` | `serviceName`、`funcs`(位置參數,非 opt) | `isestr`/`isearr` | `'[empty]'`/`[]` | 刻意不套:設計為「允許只當 client 調用」,與驗證無關 |
+| `WPubsubClientComu` | `opt` 整份原樣交給 `WPubsubClient`,另以 `getOptReader` 讀 `timeout`、`token` | `rd.int`(timeout,預設 300000)、`rd`(token,字串) | timeout 無效改預設;token 已由 `WPubsubClient` 嚴格讀取 | `timeout` 為執行參數(K3);`token` 供拒絕值遮罩 |
+| `WPubsubClientComu` | `optReq`(第 4 參數) | `getOptReader` 讀 `timeout`、`onTrace` | timeout 無效改用建構值;onTrace 非函數視為未給 | 每次呼叫覆蓋建構 `opt.timeout` |
+| `WPubsubClientComu` | 建構 `serviceName`、`funcs`(位置參數,非 opt) | `isestr`/`isearr` | `'[empty]'`/`[]` | 刻意不套:設計為「允許只當 client 調用」,與驗證無關 |
+| `WPubsubClientComu` | `reqServiceFunc` 之 `serviceName`、`func`(必須參數,非 opt) | `isestr`＋不含 `+`／`#` | reject 固定訊息 | 已套(R-COMU-07):無效會使 topic 被 broker 拒收並無限重連 |
 
 - 非一般物件之 `opt`(類別實例、原型帶設定、`Map` 等)自 2026-12-04 起於兩建構子一律拒絕(因各有 strict 鍵);修前以 `lodash get` 讀(含繼承屬性).
 - worker 版:引數經結構化複製傳入 worker(類別實例變一般物件而被接受、函數如 `funLog` 於主執行緒拋 `DataCloneError`);建構於 worker 內拋出時,主執行緒收 `error` 事件(訊息同上),其後呼叫以同一訊息 reject(實測,試建之 `w-pubsub-client.wk.umd.js`).
@@ -116,16 +118,55 @@
 - 盤點:Grep `Array.isArray` 於 `src/WPubsubClientComu.mjs`(須 1,位於 `procSubscribe`).
 - 測試:`test/api-opt.test.mjs` R-COMU-02(`[]`、`['']`、未給、字串;記錄 `MqttClient.prototype.subscribe` 之引數只見探針、server 端只見探針訂閱,仍可調用他人服務).
 
-### R-COMU-03 服務端之 reject 值原樣傳回調用端(`pmConvertResolve` 刻意不套)
+### R-COMU-03 服務端之 resolve／reject 值以 JSON 可表示者原樣傳回(Error 轉一般物件、憑證遮罩;`pmConvertResolve` 刻意不套)
 
-- 規則:`procInput` 以 `.then`/`.catch` 組 `{ state: 'success' | 'error', msg }`,**不改用** wsemi `pmConvertResolve`:拒絕值來自使用端之 `procFun`(外部值),該函數會把形似 `{ reason: 'cancelled' }` 者改判 `state: 'cancelled'`、`msg: ''`(其說明亦明載外部值勿以它分類),而調用端 `procOutput` 只認 `success`/`error`,`cancelled` 落入 `invalid state`,`reqServiceFunc` 永不返回.
-- 測試:`test/api-opt.test.mjs` R-COMU-03(含 `{ reason: 'cancelled', code: 7 }`、字串、`0`、`null`);直接套 `pmConvertResolve` 之變異此案紅(10 秒防懸置).
+- 規則:`procInput` 以 `.then`/`.catch` 組 `{ state: 'success' | 'error', msg }`,**不改用** wsemi `pmConvertResolve`:該函數會把形似 `{ reason: 'cancelled' }` 者改判 `state: 'cancelled'`、`msg: ''`(其說明亦明載外部值勿以它分類),而調用端 `procOutput` 只認 `success`/`error`,將落入 `invalid response`／懸置.字串、`0`、`null`、一般物件等 JSON 可表示者原樣;任何深度之 Error 依 R-COMU-04 轉一般物件;拒絕值依 R-COMU-04 遮憑證.線上格式仍為 `{ state, msg }`,新舊版互通.
+- 測試:`test/api-opt.test.mjs` R-COMU-03(含 `{ reason: 'cancelled', code: 7 }`、字串、`0`、`null`);直接套 `pmConvertResolve` 之變異此案紅(10 秒防懸置).`test/api-comu-rpc.test.mjs` R-COMU-04a~l、R-COMU-05i.
+
+### R-COMU-04 傳輸值之編碼與憑證遮罩(2026-12-05 新增,排程第 901 項)
+
+- 規則:`input`、resolve 值與 reject 值共用同一份 `toWire`:以 `JSON.stringify` 之 replacer,凡任何深度之 Error 先經 wsemi `maskDiagErr(e, getDiagSecrets({ values: [token] }))` 再轉一般物件.一般物件為「自有可列舉屬性(排除 `stack`)＋ `name`、`message`、`code`、`cause`、`errors`」;不傳 `stack`,呼叫端不重建 Error 實例.**判定以原值為準**:`JSON.stringify` 先套用 `toJSON` 才呼叫 replacer,故真正之 Error 實例以 holder 之原值處理,其自定義 `toJSON`(如 AxiosError,回傳含 `stack` 與設定)一律不採用(主控 2026-12-05 裁定維持:自有屬性含循環者,拒絕時退基本欄位、放在成功值內回 `invalid result`).**Error 之判定只有 `isRealError`**(`instanceof Error`,或內部標籤為 `[object Error]`／`[object DOMException]`,含跨 realm;主控 2026-12-05 裁定):只具字串 `name`、`message` 之一般物件或類別實例不是 Error,依 JSON 語意傳輸、放在成功值內不遮,放在拒絕值內仍受拒絕值之整份遮罩;不得改用 lodash `isError`(其鴨子型別使成功值內之類別實例之密碼類鍵被遮成 `***`).`maskDiagErr` 之遮罩副本仍為真正之 Error(wsemi 1.9.103 實測:一般、子類別、`AggregateError`、原型為 null、跨 realm、深層改走 `maskDiagCopy` 者皆是),故判定可對副本施行.同一 Error 於一次編碼內回同一個一般物件(`seen`),使指回祖先之循環(自指、互指、經一般物件指回)由 `JSON.stringify` 偵測而拋錯(依 R-COMU-05 退回基本欄位);不得靠遞迴到堆疊溢位——溢位可能發生於 `maskDiagErr` 內部而被其吞掉,送出截斷之巢狀內容,結果隨堆疊深度而異.拒絕值之頂層另整份經 `maskDiagErr`(含字串與非 Error 物件);input 與成功值之一般資料不遮,僅其中之 Error 走同一轉換.其餘值依 JSON 語意(`undefined`／函數／`NaN` → `null`、`Date` → ISO 字串、`Map` → `{}`).「Error → 一般物件」與遮罩為本套件自有之傳輸規則,不收進 wsemi.
+- why:修前 Error 經 JSON 後成 `{}`(帶 `code` 者只剩 `code`),Error 之 message 與 `cause` 遺失;新規則使兩端一致且不傳 stack.憑證遮罩讓 Error 之 message 首次真正到達對方時不再帶出網址帳密與 broker token.自定義 `toJSON` 若採用,`stack` 照樣送出且 input／成功值內之 Error 完全不遮(ds901w 之初版即如此,2026-12-05 審計實測).
+- 限制:自有屬性含不可序列化者之 Error(如帶循環之 `request` 屬性)依 R-COMU-05 處置.訊息只能經原型存取器取得之 Error(如 `DOMException`),wsemi `maskDiagErr` 不檢查其內容(其「已知限制」),其 `message` 內之憑證**不會被遮**(2026-12-05 實測;待主控裁示).跨 realm 之 `DOMException` 分支於 Node 無法構造,未測.
+- 盤點:Grep `let pickErrBase|let isRealError|let errToObj|let toWire|let encodeOutput` 於 `src/WPubsubClientComu.mjs`(各 1);Grep `maskDiagErr\(` 於該檔(須 3:replacer、拒絕值頂層、不可序列化退路);Grep `getDiagSecrets\(`(須 1);Grep `isError` 於 `src/`(須 0);Grep `isRealError\(` 於該檔(須 3:replacer 之取原值與判定、不可序列化退路);`Array.isArray` 仍須恰 1(R-COMU-02).
+- 站點:`src/WPubsubClientComu.mjs:128-144`(`pickErrBase`)、`:146-153`(`isRealError`)、`:155-186`(`errToObj`)、`:188-210`(`toWire`)、`:212-231`(`encodeOutput`)、`:331,339`(procInput 成功／失敗)、`:461`(input).
+- 測試:`test/api-comu-rpc.test.mjs` R-COMU-04a(Error→`{name,message}`)、04b(TypeError＋code)、04c(AggregateError＋cause)、04d(resolve 內 Error)、04e(input 內 Error)、04f(監聽器同步拋 Error)、04g(拒絕值之字串、物件、Error 遮憑證,逐字比對)、04h(無 stack)、04i(Date／Map／undefined／NaN 之 JSON 語意)、04j(input 與成功值內之 Error 遮憑證、一般資料不遮)、04k(其他自有屬性保留)、04l(自定義 `toJSON` 之 Error)、04m(只具字串 name、message 之類別實例與一般物件不算 Error:input 與成功值逐字原值、拒絕值整份遮罩、不可序列化者回 `invalid reason`)、04n(跨 realm Error 與 `DOMException`)、05f/05g(不可序列化與循環之 Error 退回 name/message;同一 Error 多次引用非循環者照常).
+
+### R-COMU-05 不可序列化之 input／resolve／reject 以固定字串 reject(2026-12-05 新增)
+
+- 規則:編碼失敗(BigInt、循環、`toJSON` 拋錯、讀取拋錯)不得懸置.`input` 於訂閱與發布前 reject `'invalid input: must be serializable to JSON'`(原為原生 `TypeError`);resolve 值改回報失敗 `'invalid result: must be serializable to JSON'`;reject 值為 `'invalid reason: must be serializable to JSON'`(詞彙依 dspec〈輸入參數之檢測機制〉§6 之序列化類 `serializable to JSON`).reject 值為 Error 而僅其屬性不可序列化者,退回 `{ name, message, code }`(只取字串或有限數).console 只印固定詞彙與本地 func 名(由 topic 查 `kpTopic`,不得用線上傳入之 `func`),不含值(V19、V20).
+- 盤點:Grep `(Promise\.reject\(|msg: )'invalid (input|result|reason): must be serializable to JSON'` 於 `src/WPubsubClientComu.mjs`(須 3);Grep `is not serializable to JSON`(須 1,固定詞彙);Grep `encodeOutput\('(success|error)', (res|err), funcLocal\)`(須 2).
+- 站點:`src/WPubsubClientComu.mjs:212-231`(encodeOutput 之退路)、`:320`(`funcLocal`)、`:458-465`(input 編碼).
+- 測試:`test/api-comu-rpc.test.mjs` R-COMU-05a~c(resolve)、05d~e(reject)、05f~g(Error 屬性不可序列化)、05h(input 且無 subscribe/publish)、05i(之後正常呼叫)、05j(console 只含本地 func 名).
+
+### R-COMU-06 請求逾時、單一結局與清理(2026-12-05 新增)
+
+- 規則:建構 `opt.timeout`(毫秒,`rd.int` `{use:'timer'}`)預設 `300000`,`0` 表不逾時;每次呼叫之 `optReq.timeout` 覆蓋,無效值依 K3 改用預設(`opt.debug` 時警告).起算於呼叫當下(涵蓋等上線、訂閱、發布、等回應),計時一律用 wsemi `pmTimeout`(不自寫 `setTimeout`／`Promise.race` 計時器),`timeout=0` 不包.逾時 reject 固定字串 `'request timeout'`(不傳 pmTimeout 之 Error,以免與服務端之 `code:'TIMEOUT'` 混淆).逾時或失敗後刪 `kpPm[id]`、不自 unsubscribe;`bDone` 使逾時後不再發布.`clear()` 先設 `bCleared` 並把 `kpPm` 內全部等待者 reject `'client cleared'`,再呼叫原 `clear`;其後呼叫立即 reject 同字串.`optReq.onTrace` 觀察 `pmTimeout` 之 `start`／`timeout`／`settle` 事件(轉交使用者,事件物件凍結);包裝函數須把使用端回調之回傳值交還 wsemi `getTrace`,其 rejection 才會被忽略(不交還即成未處理之拒絕,Node 預設結束行程);`timeout=0` 時不呼叫.本次呼叫之無效值警告依 `optReq.debug`／`optReq.funLog`.
+- 限制:逾時只代表呼叫端不再等,**不取消**服務端之執行;呼叫自身提供之服務而當下離線者,逾時後上線仍會發布.`clear()` 後 `WPubsubClient` 內等上線之計時器仍可能撐住行程最長 201 秒(R-CLIENT-02 之既有行為).
+- 盤點:Grep `pmTimeout\(` 於 `src/`(須 1,`WPubsubClientComu` 內);Grep `Promise\.reject\('request timeout'\)`(須 1);Grep `(pm\.reject|Promise\.reject)\('client cleared'\)`(須 2:`clear` 之了結與其後呼叫);Grep `return onTrace \? onTrace\(e\) : undefined`(須 1).
+- 站點:`src/WPubsubClientComu.mjs:122`(建構預設)、`:453-456`(每次呼叫)、`:467-470`(已 `clear` 者)、`:491-501`(`send`)、`:503-533`(`trace`、`pmTimeout`、`.catch`／`.finally`)、`:537-547`(`clear`).
+- 測試:`test/api-comu-rpc.test.mjs` R-COMU-06a(200ms 逾時與事件序)、06b(每次呼叫覆蓋與 `0`)、06c(預設 300000 以假時鐘驗)、06d(無效值改用 300000)、06e(逾時後服務端才 resolve)、06f(無 broker 逾時後上線不發布)、06g(300000 計時器皆清除)、06h(等回應中 `clear()`)、06i(`clear()` 後呼叫)、06j(了結後不留等待者:以同 id 之到回應走無等待者路徑為證)、06k(多筆等待中 `clear()`)、06l(建構之 `timeout` 無效／`0`／數字字串與警告)、06m(`onTrace` 拋錯與 rejection).
+
+### R-COMU-07 必須參數、訂閱失敗與未知回應(2026-12-05 新增)
+
+- 規則:`reqServiceFunc` 之 `serviceName`、`func` 須為非空字串且不含 `+`／`#`,組出之 topic 須 ≤ 65535 位元組;無效時於任何副作用前 reject,訊息固定、不回顯值:`invalid serviceName: must be a non-empty string without + or #`、`invalid func: must be a non-empty string without + or #`、`invalid topic: must be a non-empty string without + or # of at most 65535 bytes`.請求之訂閱失敗即 reject 該錯誤、不發布.`procOutput` 先以 `id` 查 `kpPm`:有等待者且 `mode` 不為 `input` 時,凡 `func` 非字串、`mode` 不為 `output`、或 `output.state` 不為 `success`／`error`,一律 `pm.reject('invalid response')`(三種情形同一字串),不 console 回應內容、不 throw;`mode` 為 `input`(自己請求之回送)照舊忽略,不得因此 reject 自己之等待者;無等待者時維持原處理(驗證後非 output 者忽略、無效訊息由 message 處理端記錄).`invalid mode[${mode}]` 一律改為 `invalid mode`.
+- 盤點:Grep `pm\.reject\('invalid response'\)` 於 `src/`(須 1);Grep `return Promise\.reject\('invalid (serviceName|func|topic):` 於 `src/WPubsubClientComu.mjs`(須 3);Grep `invalid mode\[` 於 `src/`(須 0).
+- 站點:`src/WPubsubClientComu.mjs:441-451`(參數與 topic)、`:493-496`(訂閱)、`:374-394`(procOutput 等待者分支)、`:289,405`(invalid mode).
+- 測試:`test/api-comu-rpc.test.mjs` R-COMU-07a(無效 serviceName/func/topic、剛好 65536 與多位元組超長、無 subscribe／publish／close、clear 完成)、07b(訂閱失敗)、07c(未知 state)、07d(mode bogus)、07e(func 非字串)、07f(自己提供之服務由自己調用:自己之 `mode:'input'` 回送同 id 不被誤 reject)、07g(請求之發布失敗即 reject 該錯誤);`test/api-opt.test.mjs` R-LOG-01(`invalid mode` 逐字、不帶值).
+
+### R-CLIENT-03 `publish` 之 topic 須為可發布之主題(2026-12-05 新增,排程第 901 項)
+
+- 規則:`src/chkTopicPub.mjs` 為單一判定:原始非空字串、不含 `+`／`#`、UTF-8 位元組長度 ≤ 65535(以 `TextEncoder` 量).`WPubsubClient.publish` 於等待上線前先判定,無效即 reject 固定字串 `'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'`;不得先等上線、不得送封包.U+0000 實測 broker 接受,本輪不收嚴.`reqServiceFunc` 之組出 topic 共用同一判定.
+- why:mqtt.js 不檢查發布 topic;含萬用字元或非字串之 topic 被 broker 拒收後 QoS2 無限重送,`clear()` 亦永不返回(修前實測)。在自有套件內擋下,不向上游通報。
+- 盤點:Grep `^import chkTopicPub ` 於 `src/`(須 2:client、comu);Grep `if \(!chkTopicPub\(topic\)\)`(須 2);Grep `Promise\.reject\('invalid topic: `(須 2:client、comu).
+- 站點:`src/chkTopicPub.mjs`;`src/WPubsubClient.mjs:12,303-305`;`src/WPubsubClientComu.mjs:16,449-451`.
+- 測試:`test/api-comu-rpc.test.mjs` R-CLIENT-03a(萬用字元、非字串、空字串、70000／65536 位元組、多位元組超長皆 reject 且無封包、clear 完成)、03b(`__proto__`、含 U+0000、剛好 65535 位元組含多位元組成功).
 
 ### R-LOG-01 console 之輸出不含連線憑證
 
-- 規則:`src/` 之 `console.log` 不得輸出 `opt.token`、含帳密之 `opt.url` 或連線 options.現有站點(判定:皆不輸出,故未套遮罩):`WPubsubClientComu.mjs:106`(subscribe 錯誤,mqtt 之 Error 不帶連線 options)、`:116`、`:288`、`:294`、`:324`(內部處理之錯誤,固定詞彙或含訊息之 `mode`)、`:270`、`:271`(無法辨識之回應 `out`/`state`,屬服務回應內容,非本套件之憑證)、`:210`(回應發布失敗);`WPubsubClient.mjs:334`、`WPubsubServer.mjs:308`(訊息解析錯誤).範圍外:以環境變數 `DEBUG` 開啟第三方 `mqtt`/`mqtt-packet` 之除錯輸出時會含 token(其函式庫行為).`url` 帶帳密者已於建構時拒絕(R-OPT-04).
-- 盤點:Grep `^\s*console\.log\(` 於 `src/`(不含 JSDoc 範例與註解),站點須恰為上列 10 處(2026-12-04).
-- 測試:`test/api-opt.test.mjs` R-LOG-01(訂閱失敗、無效訊息、連線被拒,輸出皆不含 token).
+- 規則:`src/` 之 `console.log` 不得輸出 `opt.token`、含帳密之 `opt.url` 或連線 options.現有站點(判定:皆不輸出,故未套遮罩):`WPubsubClientComu.mjs:219`(輸出不可序列化之固定詞彙與本地 func 名,非線上傳入之 func)、`:250`(subscribe 錯誤,mqtt 之 Error 不帶連線 options)、`:260`、`:421`、`:427`(內部處理之錯誤;`invalid mode` 已不帶值)、`:351`(回應發布失敗);`WPubsubClient.mjs:344`、`WPubsubServer.mjs:308`(訊息解析錯誤).範圍外:以環境變數 `DEBUG` 開啟第三方 `mqtt`/`mqtt-packet` 之除錯輸出時會含 token(其函式庫行為).`url` 帶帳密者已於建構時拒絕(R-OPT-04).
+- 盤點:Grep `^\s*console\.log\(` 於 `src/`(不含 JSDoc 範例與註解),站點須恰為上列 8 處(2026-12-05).
+- 測試:`test/api-opt.test.mjs` R-LOG-01(訂閱失敗、無效訊息、連線被拒,輸出皆不含 token;無效 mode 不得回顯值).
 
 ## 二、測試規則(由規格產出之測試項目)
 
@@ -148,6 +189,11 @@
 | R-CLIENT-02a~i | 見 R-CLIENT-02(connect 前呼叫之完成不受輪詢量化、已 online 不等待、多等待者全喚醒、無洩漏、逾時語意不變、斷線重連期間、不依賴使用者之 connect 監聽器) | `test/api-client-online.test.mjs` |
 | R-BROKER-05a/b/c/d/e | 見 R-BROKER-05(連續發布超車不遺失、重疊訂閱不重複、QoS0 降級、大量訊息) | `test/api-broker-order.test.mjs` |
 | R-OPT-01a~f、02a~c、03a~d、04a~b、05a~f、R-COMU-02、R-COMU-03、R-LOG-01 | 見上列各條(opt 檢測與拒絕建構、無副作用、放行行為不變、`funcs` 空、reject 值傳遞、console 不含憑證) | `test/api-opt.test.mjs` |
+| R-COMU-04a~n | 見 R-COMU-04(Error 轉一般物件、不含 stack、自定義 `toJSON` 不採用、其他自有屬性保留、憑證遮罩與不遮之範圍、JSON 語意、Error 之判定) | `test/api-comu-rpc.test.mjs` |
+| R-COMU-05a~j | 見 R-COMU-05(不可序列化之 input／resolve／reject 固定訊息、console 只含本地 func 名) | `test/api-comu-rpc.test.mjs` |
+| R-COMU-06a~m | 見 R-COMU-06(逾時預設與覆蓋、事件序、假時鐘、清理、clear、建構值、`onTrace` 回調) | `test/api-comu-rpc.test.mjs` |
+| R-COMU-07a~g | 見 R-COMU-07(參數、訂閱與發布失敗、未知回應、自己請求回送) | `test/api-comu-rpc.test.mjs` |
+| R-CLIENT-03a/b | 見 R-CLIENT-03(publish 之 topic 檢測;有效邊界) | `test/api-comu-rpc.test.mjs` |
 | (既有)事件序列 | server/client 事件之整體序列(`pubsub.test.mjs`)與服務調用(`pubsub_comu.test.mjs`);各含一個「broker 啟動延遲 3500 ms(持久化 setup 注入延遲)」之負載模擬變體,事件序列須不變 | `test/pubsub.test.mjs`、`test/pubsub_comu.test.mjs` |
 
 ### 埠與資料夾分配(固定,≥ 8000,各測試檔不同)
@@ -164,6 +210,7 @@
 | `api-broker-order.test.mjs` | 8771 | `test/_tmp/api-broker-order/db` |
 | `api-client-online.test.mjs` | 8772(另以 `listen(0)` 取一個無人監聽之埠供逾時案連不上) | `test/_tmp/api-client-online/db` |
 | `api-opt.test.mjs` | 8773(無效案與超界 port 案攔截 `listen` 不實際監聽;client 連線目標案另攔截 `net.createConnection` 改連 `listen(0)` 取得之無人監聽埠) | `test/_tmp/api-opt/db<n>` |
+| `api-comu-rpc.test.mjs` | 8774(另以 `listen(0)` 取一個無人監聽之埠供 06f;06f 之第二 server 於該埠啟動) | `test/_tmp/api-comu-rpc/db`、`db-06f` |
 
 8766-8769 為探測腳本(`./tmp/`)保留,不入測試.
 
@@ -172,8 +219,9 @@
 | 改動 | 須跑 |
 |---|---|
 | `src/WPubsubServer.mjs`(broker、持久化、關閉、驗證) | 全部(`npm test`,約 10 秒) |
-| `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部 |
-| `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs`、`api-comu.test.mjs`、`api-opt.test.mjs` |
+| `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部;另 `api-comu-rpc.test.mjs`(R-CLIENT-03) |
+| `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs`、`api-comu.test.mjs`、`api-opt.test.mjs`、`api-comu-rpc.test.mjs` |
+| `src/chkTopicPub.mjs`(新) | `api-comu-rpc.test.mjs` |
 | `test/tools/pubsubTestHelper.mjs`(含 `injectPersistenceDelay`) | 全部 |
 | 升級 aedes、aedes-persistence、aedes-persistence-level、mqtt | 全部,另驗 R-ARCH-04 |
 
@@ -191,3 +239,4 @@
 
 - 2026-11-09:改用 aedes 1.2.0(原 0.51.3;0.x 無安全公告回補,見 `sgud/exp/experience.md`).對外 API 無簽名變更;須 Node.js ≥ 20(UMD 載入 ESM-only 之 aedes 另須 ≥ 20.19 / 22.12);`clear()` 現在亦關閉資料庫;broker 啟動失敗改發 `broker-error`.詳見 `README.md`〈Upgrade notes〉.
 - 2026-12-04(1.0.87 之後):`WPubsubServer` 之 `tokens`、`storage` 與 `WPubsubClient`/`WPubsubClientComu` 之 `url`、`token` 給了而無效,以及非一般物件之 `opt`,建構即同步拋錯(原靜默改用預設;`tokens` 原型別不對即全部放行).是否驗證與白名單於建構時定案(原清空陣列即全部放行);兩建構子之 `port` 給了而無效即拒絕(原 `0`／非整數取 8080、`'0x10'` 為 16、`70000` 拋 `ERR_SOCKET_BAD_PORT`);client `url` 須恰為 `<協定>://<主機>` 且協定限 7 種、不得帶帳密/埠/路徑/查詢(R-OPT-04);`timeReconnect` 超過 2147483647 改用預設(原退化為 1 ms 重連);`funcs` 為空不再呼叫 `subscribe([])`.詳見 `README.md`〈Breaking changes〉與 R-OPT-01、R-OPT-02、R-OPT-04.
+- 2026-12-05(1.0.89 之後,排程第 901 項):`WPubsubClientComu.reqServiceFunc` 之輸入、成功值與拒絕值改以 JSON 編碼傳輸(線上格式不變,新舊版互通)——任何深度之 Error 變一般物件(不含 stack,自定義 `toJSON` 不採用),拒絕值整份與任何深度之 Error 之憑證遮成 `***`;不可序列化者以固定字串 reject(原懸置或原生 TypeError);請求預設 300000 ms 逾時(`opt.timeout`,每次呼叫 `optReq.timeout` 覆蓋,`0` 不逾時;原無逾時);`clear()` 使等待者 reject `'client cleared'`、其後呼叫立即 reject;`serviceName`／`func`／組出之 topic 與 `publish` 之 topic 無效即固定訊息 reject(原無限重連且 `clear()` 永不返回);訂閱失敗即 reject 不發布;有等待者之未知回應 reject `'invalid response'`;`invalid mode` 不再帶值;`publish` 之二進位 payload 不保留(經 JSON)。詳見 `README.md`〈Breaking changes (service calls)〉與 R-COMU-03~07、R-CLIENT-03.

@@ -74,3 +74,25 @@
 - **先查後等**:server 事件已發生之競態以「先查 `startServer` 紀錄之 events,無才掛 `waitEvent`」解(查與掛之間無 await 即不漏),見 `waitServerSubscribed`.
 - (2026-12-02 ps814 已改)`WPubsubClient` 原以 `waitFun`(週期 1 秒)等待 online,離線時呼叫 `publish`/`subscribe`/`unsubscribe` 被量化為 1 秒之倍數;現為事件驅動(R-CLIENT-02),connect 前呼叫即在 connect 事件後 1~5 ms 完成(實測修前 connect 後 993~1015 ms、修後 1~5 ms).測試不必再為避開輪詢而等 `connect` 才呼叫.
 - LevelDB 於 Windows 之資料夾刪除須先 `db.close()`;`fs.rmSync` 加 `maxRetries`.
+
+## 服務調用之編碼、逾時與清理(2026-12-05 ds901w)
+
+- **wsemi 計時器之 `onTrace` 契約是單一事件物件**:`pmTimeout` 經 `getTrace` 呼叫 `onTrace({ type, ms })`,不是 `(type, info)`.要同時記錄「是否逾時」與轉交使用者時,包裝函數須收一個事件物件並交還使用端回調之回傳值(`trace(e){ if(e.type==='timeout') bTimeout=true; return onTrace(e) }`,理由見下節);寫成 `(type,info)` 會使 `bTimeout` 永不為真、使用者收不到事件,且會把 pmTimeout 之 Error 原樣傳出而非固定字串.
+- **resolve 一個 Promise 會採用其狀態**:測試中以 `new Promise((resolve)=>{ received=resolve })` 等服務端收到請求時,`received(pm)` 會讓外層 promise 一直等到 `pm` settle(看起來像服務端沒收到);要傳值就用包裝物件或無參 `resolve()`.
+- **凍結 `setTimeout` 會連服務端之脫勾一起凍結**:`WPubsubClientComu` 之 message 處理以 `setTimeout(...,1)` 脫勾,若在假時鐘下呼叫有服務端之往返,服務端不會處理而請求懸置.測「請求端逾時」用無人服務之 topic(或把真實時鐘之往返與假時鐘之逾時分兩段),不要在有服務端往返時凍結 `setTimeout`.
+- **修前紅不一定要切 git**:把目前 `src` 快照到 `tmp`,以先前之 pre 副本覆蓋 `src` 跑修前測試,跑完再以 post 快照還原;快照要在最後一次 lint 修正後重新取,否則會還原掉修正.
+- **遮罩不必自行解析網址**:`maskDiagErr` 之 `getCtx`(cred 預設 true)已內建網址帳密、憑證鍵值對與 Bearer 樣式;`getDiagSecrets({ values:[token] })` 只需帶 broker token,Error 訊息內之 `mongodb://u:pw@h/db` 與 `cause` 即會遮.
+
+## 服務調用之編碼審計(2026-12-05 sn901a)
+
+- **不要以「遞迴到堆疊溢位」當循環偵測**:replacer 每次回傳新物件時,`JSON.stringify` 偵測不到指回祖先之循環;原以 `RangeError` 接住退回,但溢位若落在 `maskDiagErr` 內部會被它的 `catch` 吞掉而「成功」送出巢狀垃圾,同一測試換前面多幾案就從綠轉紅(舊寫法於 sn901a 之測試檔 10 跑 10 紅,於原 35 案之檔全綠).改為同一來源回同一轉換結果,讓 `JSON.stringify` 自己判循環.
+- **`JSON.stringify` 先套 `toJSON` 才呼叫 replacer**:以 replacer 對某類值(如 Error)做處理時,replacer 收到的是 `toJSON` 之結果,帶 `toJSON` 之 Error(AxiosError 即是)整個繞過;要以 `function(k, x)` 之 `this[k]` 取原值判定.凡「任意深度之某類值」之規則,測試資料須含自定義 `toJSON` 者.
+- **包裝使用端回調時要交還其回傳值**:wsemi `getTrace` 只對「它呼叫的函數」之回傳值掛 `catch`;包裝函數丟掉回傳值,使用端 async 回調之 rejection 即成未處理(Node 預設結束行程).回調類功能一律測「回傳 rejection」之案.
+- **console 之固定詞彙不得夾線上值**:`procInput` 之外層 `func` 是線上傳入者,`core` 內同名變數才是本地值;寫記錄前看清楚該名稱來自哪一層.
+- **判定「是不是 Error」不用鴨子型別**:lodash `isError` 把任何具字串 `name`、`message` 之非一般物件當 Error,使成功值內之類別實例被遮罩改寫;本套件改用 `instanceof Error` 加內部標籤(跨 realm 之 Error 只能靠標籤).換判定前先確認遮罩副本仍通過新判定.
+- **只讀自有屬性之遮罩看不到原型存取器**:`DOMException` 之 `name`、`message` 是原型存取器,`maskDiagErr` 回原物件;凡「先遮罩、再以存取器取欄位」之寫法,須以這類值實測.
+- **背景變異批次被中止時要回驗原始碼**:批次以「改檔→跑→還原」進行,行程被停掉即停在改過之狀態(本輪實例:`clear()` 內多一行 `break`);停掉後與快照逐位比對.
+- **盤點指令寫完須實跑**:以訊息字串計數時,JSDoc 與註解也會命中,盤點樣式要寫成只命中程式行(如含 `Promise.reject(`).
+- **清理類邏輯可用行為觀察**:`kpPm` 是閉包不可見,但「了結後同 `id` 之無效回應走無等待者路徑(記錄 `invalid mode`)」可證已清除.
+- **多位元組與逐一邊界**:以位元組為單位之上限,只用 ASCII 之測試分不出「位元組」與「字元數」.
+
