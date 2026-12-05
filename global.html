@@ -143,6 +143,8 @@
     <dd class="tag-description"><ul class="dummy"><li><p>建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能</p>
 <p><code>subscribe</code>、<code>unsubscribe</code>、<code>publish</code> 於尚未上線（含斷線重連期間）呼叫時會等待上線：已上線則立即執行，否則於 <code>connect</code> 事件發生當下繼續（事件驅動，無輪詢延遲）；
 最久等待 201 秒，仍未上線則 reject 固定字串 <code>'exceeded attemptNum'</code>。</p>
+<p><code>publish</code> 之 topic 須為非空字串、不含萬用字元 <code>+</code> 或 <code>#</code>、UTF-8 長度不超過 65535 位元組，無效即於等待上線前 reject 固定字串
+<code>'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'</code>（mqtt.js 不檢查發布 topic，broker 拒收後會無限重送並使 <code>clear()</code> 永不返回）。</p>
 <p>opt須為一般物件(原型為Object.prototype或null), 只讀其自有屬性; 一般之鍵給了而無效即改用預設(opt.debug為true時另輸出警告, 不含傳入之值).
 連線目標(opt.url, opt.port)與憑證(opt.token)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於任何連線.</p></li></ul></dd>
     
@@ -150,7 +152,7 @@
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="WPubsubClient.mjs.html">WPubsubClient.mjs</a>, <a href="WPubsubClient.mjs.html#line154">line 154</a>
+        <a href="WPubsubClient.mjs.html">WPubsubClient.mjs</a>, <a href="WPubsubClient.mjs.html#line158">line 158</a>
     </li></ul></dd>
     
 
@@ -671,13 +673,29 @@
 <dl class="details">
     
     <dt class="tag-description">Description:</dt>
-    <dd class="tag-description"><ul class="dummy"><li><p>建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能</p></li></ul></dd>
+    <dd class="tag-description"><ul class="dummy"><li><p>建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能</p>
+<p>以 <code>reqServiceFunc</code> 調用服務時，輸入、成功值與拒絕值皆以 JSON 傳輸：
+任何深度之 Error 轉為一般物件 <code>{ name, message, code?, cause?, errors?, ... }</code>（自有可列舉屬性，不含 <code>stack</code>；Error 自定義之 <code>toJSON</code> 不採用；呼叫端不會重建 Error 實例）；
+所稱 Error 指真正之錯誤實例（含跨 realm 與 <code>DOMException</code>），只具字串 <code>name</code>、<code>message</code> 之一般物件或類別實例依 JSON 語意傳輸；
+拒絕值整份與任何深度之 Error（含輸入與成功值內者）之憑證（網址帳密、密碼類鍵、broker token）遮成 <code>***</code>，其餘一般資料不遮；例外：<code>DOMException</code> 等訊息只能經存取器取得者，其訊息不遮。</p>
+<p><code>reqServiceFunc(serviceName, func, input, optReq = {})</code> 回傳 Promise，reject 值為服務端之拒絕值，或下列固定字串：
+<code>'invalid serviceName: must be a non-empty string without + or #'</code>、<code>'invalid func: must be a non-empty string without + or #'</code>、
+<code>'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'</code>（以上先於任何訂閱與發布）、
+<code>'invalid input: must be serializable to JSON'</code>、<code>'invalid result: must be serializable to JSON'</code>、<code>'invalid reason: must be serializable to JSON'</code>、
+<code>'request timeout'</code>、<code>'client cleared'</code>、<code>'invalid response'</code>；請求之訂閱或發布失敗則 reject 該錯誤（訂閱失敗者不發布）。
+<code>'invalid response'</code> 為有等待者之回應形狀不合法（<code>func</code> 非非空字串、<code>mode</code> 非 <code>output</code>，或 <code>output.state</code> 非 <code>success</code>／<code>error</code>；自己請求之 <code>mode:'input'</code> 回送會被忽略）。</p>
+<p>請求預設 300000 毫秒逾時（可由建構 <code>opt.timeout</code> 或每次呼叫之 <code>optReq.timeout</code> 覆蓋，<code>0</code> 表不逾時）；
+逾時只代表呼叫端不再等待，<strong>不取消</strong>服務端之執行（呼叫自身提供之服務而當下離線者，逾時後上線仍會發布）。
+<code>clear()</code> 會使等待中請求 reject <code>'client cleared'</code>，其後之呼叫亦立即以同字串 reject。</p>
+<p><code>optReq</code>：<code>timeout</code>（本次呼叫之逾時毫秒數，無效者改用建構值）；<code>onTrace</code>（本次呼叫之觀察回調 <code>(e) =&gt; {}</code>，<code>e</code> 為凍結之事件物件 <code>{ type, ... }</code>，
+依序為 <code>start</code>、<code>timeout</code>（僅逾時者）、<code>settle</code>，<code>timeout</code> 為 <code>0</code> 時不呼叫；其拋錯與回傳之 rejection 皆忽略）；
+<code>debug</code>、<code>funLog</code>（本次呼叫之無效值警告，同建構之同名選項）。</p></li></ul></dd>
     
 
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="WPubsubClientComu.mjs.html">WPubsubClientComu.mjs</a>, <a href="WPubsubClientComu.mjs.html#line54">line 54</a>
+        <a href="WPubsubClientComu.mjs.html">WPubsubClientComu.mjs</a>, <a href="WPubsubClientComu.mjs.html#line82">line 82</a>
     </li></ul></dd>
     
 
@@ -724,7 +742,33 @@
 
     <h5 class="h5-examples">Example</h5>
     
-    <pre class="prettyprint"><code>import WPubsubClientComu from './src/WPubsubClientComu.mjs'//服務端A, 提供service-for-A之calc-Alet wpcA = new WPubsubClientComu('service-for-A', ['calc-A'], {    port: 8081,    token: 'token-for-test',    clientId: 'id-for-client-A',})wpcA.on('procFun', ({ func, input, pm }) => {    if (func === 'calc-A') {        let { p1, p2 } = input        pm.resolve(`${p1}+${p2}=${p1 + p2}`)    }})//調用端B, 僅調用不提供服務let wpcB = new WPubsubClientComu('service-for-B', [], {    port: 8081,    token: 'token-for-test',    clientId: 'id-for-client-B',})let r = await wpcB.reqServiceFunc('service-for-A', 'calc-A', { p1: 1, p2: 2.5 })console.log(r)// => '1+2.5=3.5'await wpcA.clear()await wpcB.clear()</code></pre>
+    <pre class="prettyprint"><code>import WPubsubClientComu from './src/WPubsubClientComu.mjs'
+
+//服務端A, 提供service-for-A之calc-A
+let wpcA = new WPubsubClientComu('service-for-A', ['calc-A'], {
+    port: 8081,
+    token: 'token-for-test',
+    clientId: 'id-for-client-A',
+})
+wpcA.on('procFun', ({ func, input, pm }) => {
+    if (func === 'calc-A') {
+        let { p1, p2 } = input
+        pm.resolve(`${p1}+${p2}=${p1 + p2}`)
+    }
+})
+
+//調用端B, 僅調用不提供服務
+let wpcB = new WPubsubClientComu('service-for-B', [], {
+    port: 8081,
+    token: 'token-for-test',
+    clientId: 'id-for-client-B',
+})
+let r = await wpcB.reqServiceFunc('service-for-A', 'calc-A', { p1: 1, p2: 2.5 })
+console.log(r)
+// => '1+2.5=3.5'
+
+await wpcA.clear()
+await wpcB.clear()</code></pre>
 
 
 
@@ -1009,7 +1053,50 @@
                 </td>
             
 
-            <td class="description last"><p>連線時用來驗證的 Token</p></td>
+            <td class="description last"><p>連線時用來驗證的 Token(亦用於遮罩拒絕值內之憑證)</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>timeout</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">Number</span>
+|
+
+<span class="param-type">String</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                    <code>300000</code>
+                
+                </td>
+            
+
+            <td class="description last"><p>服務調用之預設逾時毫秒數, 整數0~2147483647, 0代表不逾時, 無效者改用預設</p></td>
         </tr>
 
     
@@ -1124,7 +1211,7 @@
         
 <div class="param-desc">
     <ul>
-<li>傳回一個具有 <code>subscribe</code>、<code>unsubscribe</code>、<code>publish</code>、<code>clear</code> 方法的事件物件</li>
+<li>傳回一個具有 <code>subscribe</code>、<code>unsubscribe</code>、<code>publish</code>、<code>reqServiceFunc</code>、<code>clear</code> 方法的事件物件</li>
 </ul>
 </div>
 
@@ -1539,7 +1626,7 @@ broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clea
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Sat Dec 05 2026 11:51:36 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Sat Dec 05 2026 16:28:48 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>
