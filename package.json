@@ -1,6 +1,6 @@
 {
   "name": "w-pubsub",
-  "version": "1.0.90",
+  "version": "1.0.91",
   "main": "dist/w-pubsub-server.umd.js",
   "dependencies": {
     "aedes": "^1.2.0",

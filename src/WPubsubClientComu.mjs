@@ -481,8 +481,8 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         }
 
         //pmm, 須於發布前登記: 服務端之回應可能先於publish之確認(QoS 2之PUBCOMP)到達(負載下或服務端即為自己時), 若待發布確認後才登記, 該回應會被視為無等待者而丟棄, 請求將永不返回
+        //pmm之處理者(pmTimeout內之競賽, 或timeout為0時下方之p.catch)皆於本函式同一次同步執行內掛上(其間無await), 而reject最早來自send之catch或message事件(皆晚於此), 故無須另掛空catch
         let pmm = genPm()
-        pmm.catch(() => {}) //回應可能於下方await pmm掛上處理前即reject, 先掛上處理以免成為未處理之拒絕(實際之錯誤仍由下方傳遞)
         kpPm[id] = pmm
 
         //bDone, 逾時或clear後不再發布

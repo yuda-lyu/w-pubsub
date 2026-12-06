@@ -786,6 +786,146 @@ describe('api-comu-rpc', function() {
         }
     })
 
+    it('R-COMU-05k: 不可序列化之Error退回基本欄位時, code只留字串與有限數(空字串、0亦留; NaN、±Infinity、物件、陣列、布林、null、BigInt、Symbol不留)', async function() {
+        let codes = [
+            { code: 'E1', keep: true },
+            { code: '', keep: true },
+            { code: 7, keep: true },
+            { code: 0, keep: true },
+            { code: -3.5, keep: true },
+            { code: NaN, keep: false },
+            { code: Infinity, keep: false },
+            { code: -Infinity, keep: false },
+            { code: { x: 1 }, keep: false },
+            { code: [1], keep: false },
+            { code: true, keep: false },
+            { code: null, keep: false },
+            { code: 7n, keep: false },
+            { code: Symbol('s'), keep: false },
+            { none: true, keep: false },
+        ]
+        let svc = await startService('svc-05k', ['f'], ({ input, pm }) => {
+            let c = codes[input.i]
+            let e = new Error(`pk-${input.i}`)
+            e.big = 1n //不可序列化屬性: 走退回基本欄位之路徑
+            if (!c.none) {
+                e.code = c.code
+            }
+            pm.reject(e)
+        })
+        let req = await startReq()
+        try {
+            for (let [i, c] of codes.entries()) {
+                let r = await expectReject(req.reqServiceFunc('svc-05k', 'f', { i }), 8000, `05k-${i}`)
+                let exp = { name: 'Error', message: `pk-${i}` }
+                if (c.keep) {
+                    exp.code = c.code
+                }
+                assert.strict.deepStrictEqual(r, exp, `第${i}案code=${String(c.code)}`)
+            }
+        }
+        finally {
+            await clearQuiet(req)
+            await clearQuiet(svc)
+        }
+    })
+
+    it('R-COMU-05l: 一次編碼內同一Error只轉換一次(重複引用、自指、互指), 循環不靠遞迴到堆疊溢位', async function() {
+        //以Error子類別原型上之name存取器計次: 本套件每轉換一個Error(轉一般物件)與退回基本欄位各讀一次, 遮罩(wsemi)不讀;
+        //各案之讀取次數互相比較(不釘絕對值), 循環案之次數不得超過「同個數之非循環Error」之次數
+        let reads = 0
+        class CountedError extends Error {}
+        Object.defineProperty(CountedError.prototype, 'name', {
+            get() {
+                reads++
+                return 'CountedError'
+            },
+            configurable: true,
+        })
+        //message含broker token: 遮罩後為與原值不同一之副本(此時以原值查與以副本查為兩條不同之路徑)
+        let msg = (s) => `${s} ${token}`
+        let svc = await startService('svc-05l', ['one', 'dup', 'single', 'big', 'self', 'pair', 'selfRes', 'pairRes'], ({ func, pm }) => {
+            let e = new CountedError(msg(func))
+            if (func === 'one') {
+                pm.resolve({ a: e })
+            }
+            else if (func === 'dup') {
+                pm.resolve({ a: e, b: [e] })
+            }
+            else if (func === 'selfRes') {
+                //成功值內之循環Error(未經頂層遮罩: 以原值查與以遮罩副本查為兩條路徑)
+                e.cause = e
+                pm.resolve({ a: e })
+            }
+            else if (func === 'pairRes') {
+                let b = new CountedError(msg('pairRes-b'))
+                e.cause = b
+                b.cause = e
+                pm.resolve({ a: e })
+            }
+            else if (func === 'single') {
+                pm.reject(e)
+            }
+            else if (func === 'big') {
+                e.big = 1n
+                pm.reject(e)
+            }
+            else if (func === 'self') {
+                e.cause = e
+                pm.reject(e)
+            }
+            else {
+                let b = new CountedError(msg('pair-b'))
+                e.cause = b
+                b.cause = e
+                pm.reject(e)
+            }
+        })
+        let req = await startReq()
+        let run = async(func, bReject) => {
+            reads = 0
+            let r = bReject ? await expectReject(req.reqServiceFunc('svc-05l', func, {}), 8000, `05l-${func}`) : await guard(req.reqServiceFunc('svc-05l', func, {}), 8000, `05l-${func}`)
+            return { r, n: reads }
+        }
+        try {
+            let one = await run('one', false)
+            let dup = await run('dup', false)
+            let single = await run('single', true)
+            let big = await run('big', true)
+            let self = await run('self', true)
+            let pair = await run('pair', true)
+            let selfRes = await run('selfRes', true)
+            let pairRes = await run('pairRes', true)
+
+            //結果(遮罩後message)
+            assert.strict.deepStrictEqual(one.r, { a: { name: 'CountedError', message: 'one ***' } })
+            let shared = { name: 'CountedError', message: 'dup ***' }
+            assert.strict.deepStrictEqual(dup.r, { a: shared, b: [shared] })
+            assert.strict.deepStrictEqual(single.r, { name: 'CountedError', message: 'single ***' })
+            assert.strict.deepStrictEqual(big.r, { name: 'CountedError', message: 'big ***' })
+            assert.strict.deepStrictEqual(self.r, { name: 'CountedError', message: 'self ***' })
+            assert.strict.deepStrictEqual(pair.r, { name: 'CountedError', message: 'pair ***' })
+            assert.strict.deepStrictEqual(selfRes.r, 'invalid result: must be serializable to JSON')
+            assert.strict.deepStrictEqual(pairRes.r, 'invalid result: must be serializable to JSON')
+
+            //次數: 校準須成立(計次有效, 退回基本欄位多讀一次)
+            assert.ok(one.n >= 1, `轉換一個Error須讀name: ${one.n}`)
+            assert.ok(single.n >= 1 && big.n > single.n, `退回基本欄位須多讀一次: single=${single.n} big=${big.n}`)
+            //同一Error於一次編碼內被引用兩次, 只轉換一次
+            assert.strict.deepStrictEqual(dup.n, one.n, `重複引用不得再轉換: dup=${dup.n} one=${one.n}`)
+            //自指: 只轉換一次後即由JSON.stringify偵測循環(次數同「單一不可序列化Error」); 互指: 兩個Error各一次
+            assert.ok(self.n <= big.n, `自指不得多轉換: self=${self.n} big=${big.n}`)
+            assert.ok(pair.n <= big.n + single.n, `互指不得多轉換: pair=${pair.n} big=${big.n} single=${single.n}`)
+            //成功值內之循環: 自指只轉換一次(同單一Error)、互指兩個Error各一次
+            assert.ok(selfRes.n <= one.n, `成功值內自指不得多轉換: selfRes=${selfRes.n} one=${one.n}`)
+            assert.ok(pairRes.n <= 2 * one.n, `成功值內互指不得多轉換: pairRes=${pairRes.n} one=${one.n}`)
+        }
+        finally {
+            await clearQuiet(req)
+            await clearQuiet(svc)
+        }
+    })
+
     //---- R-COMU-06: 逾時與清理 ----
 
     it('R-COMU-06a: 無人服務之topic於timeout:200時reject固定字串, 事件序為start→timeout→settle', async function() {
@@ -1230,6 +1370,193 @@ describe('api-comu-rpc', function() {
         }
     })
 
+    it('R-COMU-06n: 請求與回應之發布、請求與服務端之訂閱皆以QoS 2', async function() {
+        let spyPub = spyMethod(mqtt.MqttClient.prototype, 'publish')
+        let spySub = spyMethod(mqtt.MqttClient.prototype, 'subscribe')
+        let svc = null
+        let req = null
+        try {
+            svc = await startService('svc-06n', ['f'], ({ pm }) => pm.resolve('ok-06n'))
+            req = await startReq()
+            let r = await guard(req.reqServiceFunc('svc-06n', 'f', {}), 8000, '06n')
+            assert.strict.deepStrictEqual(r, 'ok-06n')
+            let isMode = (a, mode) => a[0] === 'svc-06n:f' && a[1] && String(a[1]).includes(`"mode":"${mode}"`)
+            let inputs = spyPub.calls.filter((a) => isMode(a, 'input'))
+            let outputs = spyPub.calls.filter((a) => isMode(a, 'output'))
+            assert.ok(inputs.length >= 1, '須有請求之發布')
+            assert.ok(outputs.length >= 1, '須有回應之發布')
+            for (let a of [...inputs, ...outputs]) {
+                assert.ok(a[2] && a[2].qos === 2, `發布須QoS 2: ${util.inspect(a[2])}`)
+            }
+            //服務端與調用端各訂閱一次(調用端於首次請求時訂閱)
+            let subs = spySub.calls.filter((a) => a[0] === 'svc-06n:f')
+            assert.ok(subs.length >= 2, `須有服務端與調用端之訂閱: ${subs.length}`)
+            for (let a of subs) {
+                assert.ok(a[1] && a[1].qos === 2, `訂閱須QoS 2: ${util.inspect(a[1])}`)
+            }
+        }
+        finally {
+            spyPub.restore()
+            spySub.restore()
+            await clearQuiet(req)
+            await clearQuiet(svc)
+        }
+    })
+
+    it('R-COMU-06o: timeout為1時啟動1ms之計時器並reject固定字串; timeout為0時服務端遲遲不回應亦不逾時, 回應到達即成功', async function() {
+        let stored = null
+        let received = null
+        let pmReceived = new Promise((resolve) => {
+            received = resolve
+        })
+        let svc = await startService('svc-06o', ['f'], ({ pm }) => {
+            stored = pm
+            received()
+        })
+        let req = await startReq()
+        try {
+            //timeout:1(無人服務之topic): 計時器以1ms啟動, 固定字串reject, 事件序start→timeout→settle
+            let events = []
+            let r1 = await expectReject(req.reqServiceFunc('svc-06o-none', 'f', {}, { timeout: 1, onTrace: (e) => events.push(e) }), 8000, '06o-1')
+            assert.strict.deepStrictEqual(r1, 'request timeout')
+            assert.strict.deepStrictEqual(events.map((e) => e.type), ['start', 'timeout', 'settle'])
+            assert.strict.deepStrictEqual(events[0].ms, 1)
+
+            //timeout:0: 不套計時器; 服務端已收到而扣住回應, 讓出數輪事件迴圈與一段觀察窗(否定斷言之觀察窗, 逾時之計時器最短1ms即會觸發), 仍未了結
+            let o = pending(req.reqServiceFunc('svc-06o', 'f', {}, { timeout: 0 }))
+            await guard(pmReceived, 8000, '06o-server-received')
+            await flush()
+            await flush()
+            await guard(new Promise((resolve) => {
+                realSetTimeout(resolve, 100)
+            }), 8000, '06o-window')
+            assert.strict.deepStrictEqual(o.settled, null, 'timeout:0不得逾時')
+            stored.resolve('late-ok')
+            await guard(o.done, 8000, '06o-settle')
+            assert.strict.deepStrictEqual(o.settled, { ok: true, res: 'late-ok' })
+        }
+        finally {
+            await clearQuiet(req)
+            await clearQuiet(svc)
+        }
+    })
+
+    it('R-COMU-06p: 請求以各種方式了結(自己提供之服務立即reject或resolve、訂閱失敗、發布失敗、clear、逾時), timeout為0與非0皆無未處理之拒絕', async function() {
+        //自行收集unhandledRejection並於讓出事件迴圈後斷言(mocha不因案內之未處理拒絕而判失敗)
+        let expectNoUnhandled = async(base, label) => {
+            await flush()
+            await flush()
+            assert.strict.deepStrictEqual([...new Set(unhandled.slice(base).map((x) => String(x)))], [], `不得有未處理之拒絕(${label})`)
+        }
+        for (let tm of [0, 8000]) {
+            let tag = `tm${tm}`
+
+            //自己提供之服務立即reject(字串、Error)或resolve: 回應可能先於呼叫端掛上處理
+            let base = unhandled.length
+            let svc = await startService(`svc-06p-self-${tag}`, ['f'], ({ input, pm }) => {
+                if (input.k === 'str') {
+                    pm.reject('boom-06p')
+                }
+                else if (input.k === 'err') {
+                    pm.reject(new Error('boom-06p'))
+                }
+                else {
+                    pm.resolve('ok-06p')
+                }
+            })
+            try {
+                for (let i = 0; i < 3; i++) {
+                    let rs = await expectReject(svc.reqServiceFunc(`svc-06p-self-${tag}`, 'f', { k: 'str' }, { timeout: tm }), 8000, `06p-str-${tag}-${i}`)
+                    assert.strict.deepStrictEqual(rs, 'boom-06p')
+                    let re = await expectReject(svc.reqServiceFunc(`svc-06p-self-${tag}`, 'f', { k: 'err' }, { timeout: tm }), 8000, `06p-err-${tag}-${i}`)
+                    assert.strict.deepStrictEqual(re, { name: 'Error', message: 'boom-06p' })
+                    let ro = await guard(svc.reqServiceFunc(`svc-06p-self-${tag}`, 'f', { k: 'ok' }, { timeout: tm }), 8000, `06p-ok-${tag}-${i}`)
+                    assert.strict.deepStrictEqual(ro, 'ok-06p')
+                }
+                await expectNoUnhandled(base, `自己提供之服務立即了結 ${tag}`)
+            }
+            finally {
+                await clearQuiet(svc)
+            }
+
+            //訂閱失敗(該topic之訂閱回報錯誤): 失敗於呼叫之同一輪事件內
+            base = unhandled.length
+            let reqSub = await startReq()
+            let origSub = mqtt.MqttClient.prototype.subscribe
+            mqtt.MqttClient.prototype.subscribe = function(topic, opts, cb) {
+                if (topic === `svc-06p-sub-${tag}:f`) {
+                    process.nextTick(() => cb(new Error('sub-fail-06p')))
+                    return this
+                }
+                return origSub.call(this, topic, opts, cb)
+            }
+            try {
+                let r = await expectReject(reqSub.reqServiceFunc(`svc-06p-sub-${tag}`, 'f', {}, { timeout: tm }), 8000, `06p-sub-${tag}`)
+                assert.ok(r instanceof Error && r.message === 'sub-fail-06p', `須reject訂閱錯誤: ${r && r.message}`)
+                await expectNoUnhandled(base, `訂閱失敗 ${tag}`)
+            }
+            finally {
+                mqtt.MqttClient.prototype.subscribe = origSub
+                await clearQuiet(reqSub)
+            }
+
+            //發布失敗
+            base = unhandled.length
+            let reqPub = await startReq()
+            let origPub = mqtt.MqttClient.prototype.publish
+            mqtt.MqttClient.prototype.publish = function(topic, message, opts, cb) {
+                if (topic === `svc-06p-pub-${tag}:f`) {
+                    process.nextTick(() => cb(new Error('pub-fail-06p')))
+                    return this
+                }
+                return origPub.call(this, topic, message, opts, cb)
+            }
+            try {
+                let r = await expectReject(reqPub.reqServiceFunc(`svc-06p-pub-${tag}`, 'f', {}, { timeout: tm }), 8000, `06p-pub-${tag}`)
+                assert.ok(r instanceof Error && r.message === 'pub-fail-06p', `須reject發布錯誤: ${r && r.message}`)
+                await expectNoUnhandled(base, `發布失敗 ${tag}`)
+            }
+            finally {
+                mqtt.MqttClient.prototype.publish = origPub
+                await clearQuiet(reqPub)
+            }
+
+            //等回應中clear(): 服務端已收到而不回應
+            base = unhandled.length
+            let received = null
+            let pmReceived = new Promise((resolve) => {
+                received = resolve
+            })
+            let svcHold = await startService(`svc-06p-hold-${tag}`, ['f'], () => {
+                received()
+            })
+            let reqClear = await startReq()
+            try {
+                let pmCall = expectReject(reqClear.reqServiceFunc(`svc-06p-hold-${tag}`, 'f', {}, { timeout: tm }), 8000, `06p-clear-${tag}`)
+                await guard(pmReceived, 8000, `06p-hold-received-${tag}`)
+                await guard(reqClear.clear(), 8000, `06p-clear-done-${tag}`)
+                assert.strict.deepStrictEqual(await pmCall, 'client cleared')
+                await expectNoUnhandled(base, `clear ${tag}`)
+            }
+            finally {
+                await clearQuiet(reqClear)
+                await clearQuiet(svcHold)
+            }
+        }
+
+        //逾時(只有非0): 無人服務之topic
+        let base = unhandled.length
+        let reqTo = await startReq()
+        try {
+            let r = await expectReject(reqTo.reqServiceFunc('svc-06p-timeout', 'f', {}, { timeout: 100 }), 8000, '06p-timeout')
+            assert.strict.deepStrictEqual(r, 'request timeout')
+            await expectNoUnhandled(base, '逾時')
+        }
+        finally {
+            await clearQuiet(reqTo)
+        }
+    })
+
     //---- R-COMU-07: 參數檢測、訂閱失敗、未知回應 ----
 
     it('R-COMU-07a: serviceName/func無效或topic超長時reject固定訊息, 無subscribe、publish、close, clear完成', async function() {
@@ -1393,6 +1720,121 @@ describe('api-comu-rpc', function() {
         }
     })
 
+    it('R-COMU-07h: 有等待者時回應之func缺漏(未給、空字串、null)或state缺漏(output缺漏、無state)即reject invalid response, 且不console回應內容', async function() {
+        let cases = [
+            ['nofunc', (id) => ({ id, mode: 'output', output: { state: 'success', msg: 'SENTINEL-RESP' } })],
+            ['emptyfunc', (id) => ({ func: '', id, mode: 'output', output: { state: 'error', msg: 'SENTINEL-RESP' } })],
+            ['nullfunc', (id) => ({ func: null, id, mode: 'output', output: { state: 'success', msg: 'SENTINEL-RESP' } })],
+            ['nostate', (id) => ({ func: 'f', id, mode: 'output', output: { msg: 'SENTINEL-RESP' } })],
+            ['nulloutput', (id) => ({ func: 'f', id, mode: 'output', output: null })],
+            ['nooutput', (id) => ({ func: 'f', id, mode: 'output' })],
+        ]
+        for (let [name, makeOutput] of cases) {
+            await runBadOutput({
+                serviceName: `svc-07h-${name}`,
+                func: 'f',
+                makeOutput,
+                expectText: 'invalid response',
+            })
+        }
+    })
+
+    it('R-COMU-07i: 無等待者時回應之func缺漏(未給、空字串、null、非字串), 調用端記錄invalid func(不含回應內容)', async function() {
+        //由raw扮演服務端: 調用端(無服務)之procInput不處理此topic, 記錄只可能來自其procOutput
+        let serviceName = 'svc-07i'
+        let topic = `${serviceName}:f`
+        let rawId = nextId('raw')
+        let raw = await startClientConnected({ url, port, token, clientId: rawId, timeReconnect: 300 })
+        await raw.wpc.subscribe(topic, 1)
+        await waitServerSubscribed(srv, rawId, topic)
+        let req = await startReq()
+        try {
+            //先完成一次請求, 使調用端已訂閱該topic, 且其後之回應皆無等待者
+            let isInput = (m) => m.topic === topic && m.message && m.message.mode === 'input'
+            let o = pending(req.reqServiceFunc(serviceName, 'f', {}, { timeout: 8000 }))
+            let got = await guard(raw.inbox.waitMatch(isInput), 8000, '07i-input')
+            let id = got.find(isInput).message.id
+            await raw.wpc.publish(topic, { func: 'f', id, mode: 'output', output: { state: 'success', msg: 'v' } }, 1)
+            await guard(o.done, 8000, '07i-settle')
+            assert.strict.deepStrictEqual(o.settled, { ok: true, res: 'v' })
+
+            for (let [name, f] of [['nofunc', undefined], ['empty', ''], ['null', null], ['number', 123]]) {
+                let log = captureLog()
+                try {
+                    let m = { id: `orphan-${name}`, mode: 'output', output: { state: 'success', msg: 'SENTINEL-RESP' } }
+                    if (f !== undefined) {
+                        m.func = f
+                    }
+                    await raw.wpc.publish(topic, m, 1)
+                    await log.waitText('invalid func', 8000)
+                    assert.ok(!log.texts.some((s) => s.includes('SENTINEL-RESP')), `console不得含回應內容(${name}): ${log.texts.join(' | ')}`)
+                }
+                finally {
+                    log.restore()
+                }
+            }
+        }
+        finally {
+            await clearQuiet(req)
+            await clearQuiet(raw.wpc)
+        }
+    })
+
+    it('R-COMU-07j: 提供該topic之服務端收到mode無效之訊息即記錄invalid mode(本端有同id之等待者時, 該等待者另reject invalid response)', async function() {
+        let serviceName = 'svc-07j'
+        let topic = `${serviceName}:f`
+        let svc = await startService(serviceName, ['f'], () => {}) //收到請求不回應: 等待者留待raw回送之訊息了結
+        let rawId = nextId('raw')
+        let raw = await startClientConnected({ url, port, token, clientId: rawId, timeReconnect: 300 })
+        await raw.wpc.subscribe(topic, 1)
+        await waitServerSubscribed(srv, rawId, topic)
+        let log = captureLog()
+        try {
+            let pmCall = svc.reqServiceFunc(serviceName, 'f', {}, { timeout: 8000 })
+            let isInput = (m) => m.topic === topic && m.message && m.message.mode === 'input'
+            let got = await guard(raw.inbox.waitMatch(isInput), 8000, '07j-input')
+            let id = got.find(isInput).message.id
+            await raw.wpc.publish(topic, { func: 'f', id, mode: 'bogus', output: { state: 'success', msg: 'SENTINEL-RESP' } }, 1)
+            let r = await expectReject(pmCall, 8000, '07j-reject')
+            assert.strict.deepStrictEqual(r, 'invalid response')
+            //記錄來自服務端之procInput(有等待者時procOutput只reject、不throw)
+            await log.waitText('invalid mode', 5000)
+            assert.ok(!log.texts.some((s) => s.includes('SENTINEL-RESP') || s.includes('bogus')), `console不得含訊息內容: ${log.texts.join(' | ')}`)
+        }
+        finally {
+            log.restore()
+            await clearQuiet(raw.wpc)
+            await clearQuiet(svc)
+        }
+    })
+
+    it('R-COMU-07k: serviceName、func之萬用字元(+、#)不論在最前面、中間、最後或單獨皆以各自之固定訊息reject, 無subscribe與publish', async function() {
+        let req = await startReq()
+        let spyPub = spyMethod(mqtt.MqttClient.prototype, 'publish')
+        let spySub = spyMethod(mqtt.MqttClient.prototype, 'subscribe')
+        let sm = 'invalid serviceName: must be a non-empty string without + or #'
+        let fm = 'invalid func: must be a non-empty string without + or #'
+        try {
+            let bad = ['+', '#', '+x', '#x', 'x+', 'x#', 'a+b', 'a#b', '++', '##']
+            for (let [i, t] of bad.entries()) {
+                let r = await expectReject(req.reqServiceFunc(t, 'f', {}), 8000, `07k-s-${i}`)
+                assert.strict.deepStrictEqual(r, sm, `serviceName=${t}`)
+                let r2 = await expectReject(req.reqServiceFunc('svc-07k', t, {}), 8000, `07k-f-${i}`)
+                assert.strict.deepStrictEqual(r2, fm, `func=${t}`)
+            }
+            //兩者皆無效時先報serviceName
+            let r3 = await expectReject(req.reqServiceFunc('+x', '#y', {}), 8000, '07k-both')
+            assert.strict.deepStrictEqual(r3, sm)
+            assert.strict.deepStrictEqual(spySub.calls.length, 0, '不得subscribe')
+            assert.strict.deepStrictEqual(spyPub.calls.length, 0, '不得publish')
+        }
+        finally {
+            spySub.restore()
+            spyPub.restore()
+            await clearQuiet(req)
+        }
+    })
+
     //---- R-CLIENT-03: publish之topic檢測 ----
 
     it('R-CLIENT-03a: publish之topic無效(含萬用字元、非字串、空字串、過長)時reject固定訊息, 不送封包, clear完成', async function() {
@@ -1423,6 +1865,22 @@ describe('api-comu-rpc', function() {
             }
         }
         finally {
+            await clearQuiet(c.wpc)
+        }
+    })
+
+    it('R-CLIENT-03c: publish之topic之萬用字元(+、#)在最前面、最後或單獨時亦reject固定訊息, 不送封包', async function() {
+        let c = await startClientConnected({ url, port, token, clientId: nextId('client-03c'), timeReconnect: 300 })
+        let spyPub = spyMethod(mqtt.MqttClient.prototype, 'publish')
+        try {
+            for (let [i, t] of ['+', '#', '+a', '#a', 'a+', 'a#', '+/#', '#/+'].entries()) {
+                let r = await expectReject(c.wpc.publish(t, 'm', 1), 8000, `03c-${i}`)
+                assert.strict.deepStrictEqual(r, 'invalid topic: must be a non-empty string without + or # of at most 65535 bytes', `topic=${t}`)
+            }
+            assert.strict.deepStrictEqual(spyPub.calls.length, 0, '不得送出封包')
+        }
+        finally {
+            spyPub.restore()
             await clearQuiet(c.wpc)
         }
     })
