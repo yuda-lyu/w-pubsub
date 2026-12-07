@@ -8,8 +8,27 @@ A tool for publish(pub) and subscribe(sub).
 [![npm download](https://img.shields.io/npm/dm/w-pubsub.svg)](https://npmjs.org/package/w-pubsub) 
 [![jsdelivr download](https://img.shields.io/jsdelivr/npm/hm/w-pubsub.svg)](https://www.jsdelivr.com/package/npm/w-pubsub)
 
-## Documentation
-To view documentation or get support, visit [docs](https://yuda-lyu.github.io/w-pubsub/global.html).
+## 定位
+MQTT之發布訂閱伺服端、用戶端與服務調用套件
+
+## 何時用 / 不適用
+- 適用:多個 Node.js 行程或主機以主題收發訊息,並自架 MQTT broker
+- 適用:需以 token 驗證連線、離線訊息補收之訊息傳遞(用戶端重啟後要補收,須固定 `clientId` 並用 QoS 1 或 2)
+- 適用:以發布訂閱做跨行程之服務調用(`WPubsubClientComu`)
+- 不適用:瀏覽器直接連線本伺服端(伺服端只開 TCP,無 WebSocket);瀏覽器與後端之通訊請改用 `w-converws` 或 `w-comor-mqtt`(兩者各有自己之伺服端)
+- 不適用:要求訊息依序送達
+- 不適用:呼叫端之間須彼此隔離資料(同一服務函數之請求與回應共用同一主題)
+
+## API 一覽
+<!-- wpt:api:start files=WPubsubServer.mjs,WPubsubClient.mjs,WPubsubClientComu.mjs -->
+
+| 名稱 | 參數 | 說明 |
+| --- | --- | --- |
+| WPubsubServer | [opt], [opt.port], [opt.storage], [opt.tokens] | 建立一個支援 Token 驗證與 LevelDB 持久化儲存的 MQTT Server |
+| WPubsubClient | [opt], [opt.url], [opt.port], [opt.token], [opt.clientId], [opt.timeReconnect], [opt.debug], [opt.funLog] | 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能 |
+| WPubsubClientComu | serviceName, funcs, [opt], [opt.url], [opt.port], [opt.token], [opt.timeout], [opt.clientId], [opt.timeReconnect] | 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能 |
+
+<!-- wpt:api:end -->
 
 ## Installation
 
@@ -241,3 +260,39 @@ await test()
 //   { clientId: 'close' }
 // ]
 ```
+
+## 用法
+`import 'w-pubsub'` 之預設匯出為伺服端;用戶端請匯入 `w-pubsub/dist/w-pubsub-client.umd.js`,服務調用之 `WPubsubClientComu` 為 `w-pubsub/dist/w-pubsub-client-comu.umd.js`。伺服端監聽之埠未限定網路介面。
+
+```alias
+import fs from 'fs'
+import WPubsubServer from 'w-pubsub'
+import WPubsubClient from 'w-pubsub/dist/w-pubsub-client.umd.js'
+
+let port = 18761
+let storage = './_db_example'
+let token = 'token-for-test'
+fs.rmSync(storage, { recursive: true, force: true })
+
+let wps = new WPubsubServer({ port, storage, tokens: [token] })
+wps.on('server-error', (err) => {
+    console.log('server-error', err)
+    process.exit(1)
+})
+await new Promise((resolve) => wps.on('server-listen', resolve))
+
+let wpc = new WPubsubClient({ port, token, clientId: 'id-for-client' })
+let pmMsg = new Promise((resolve) => wpc.on('message', resolve))
+
+await wpc.subscribe('task', 2)
+await wpc.publish('task', 'result', 2)
+console.log(await pmMsg)
+// => { topic: 'task', message: 'result' }
+
+await wpc.clear()
+await wps.clear()
+fs.rmSync(storage, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
+```
+
+## Documentation
+To view documentation or get support, visit [docs](https://yuda-lyu.github.io/w-pubsub/global.html).
