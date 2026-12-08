@@ -7,9 +7,11 @@ import isstr from 'wsemi/src/isstr.mjs'
 import getOptReader from 'wsemi/src/getOptReader.mjs'
 import j2o from 'wsemi/src/j2o.mjs'
 import evem from 'wsemi/src/evem.mjs'
+import evEmit from 'wsemi/src/evEmit.mjs'
 import genID from 'wsemi/src/genID.mjs'
 import genPm from 'wsemi/src/genPm.mjs'
 import chkTopicPub from './chkTopicPub.mjs'
+import genReportListenerError from './genReportListenerError.mjs'
 
 
 //protocolsUrl, 本套件支援之連線協定: mqtt.js於Node可建立者(mqtt, tcp為TCP; mqtts, ssl, tls為TLS; ws, wss為WebSocket; 瀏覽器版mqtt.js只有WebSocket, mqtt與tcp走ws, mqtts走wss)
@@ -46,6 +48,9 @@ function chkUrl(url) {
  *
  * `publish` 之 topic 須為非空字串、不含萬用字元 `+` 或 `#`、UTF-8 長度不超過 65535 位元組，無效即於等待上線前 reject 固定字串
  * `'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'`（mqtt.js 不檢查發布 topic，broker 拒收後會無限重送並使 `clear()` 永不返回）。
+ *
+ * 事件監聽器（`connect`、`reconnect`、`message`、`error`、`offline`、`close`、`end`）彼此隔離：一個監聽器同步拋錯或其回傳之 Promise 被 reject（如 async 監聽器），其餘監聽器照呼叫，
+ * 收訊、重連與 `clear()` 照常。除 `error` 外之事件，拋出值原樣以 `error` 事件交給 `error` 監聽者；沒有 `error` 監聽者，或拋錯者即 `error` 監聽器時，只以 `console.error` 輸出安全摘要 `{ errType, errCode }`（不含訊息）。
  *
  * opt須為一般物件(原型為Object.prototype或null), 只讀其自有屬性; 一般之鍵給了而無效即改用預設(opt.debug為true時另輸出警告, 不含傳入之值).
  * 連線目標(opt.url, opt.port)與憑證(opt.token)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於任何連線.
@@ -195,6 +200,14 @@ function WPubsubClient(opt = {}) {
     //ev
     let ev = evem()
 
+    //emit, 對外事件一律由此派發(wsemi evEmit): 逐一呼叫監聽器, 一個監聽器同步拋錯或其回傳之Promise被reject, 不影響其後之監聽器與本套件其後之處理(收訊、重連、clear);
+    //除error外之事件, 拋出值改以error事件交出(無error監聽者則經診斷出口); error事件之監聽器出錯只經診斷出口
+    let tag = 'w-pubsub WPubsubClient'
+    let reportError = genReportListenerError(ev, tag)
+    let emit = (name, ...args) => {
+        evEmit(ev, name, args, { tag, funError: name === 'error' ? null : reportError })
+    }
+
     //online
     let online = false
 
@@ -231,13 +244,13 @@ function WPubsubClient(opt = {}) {
         // console.log(`client in`, clientId)
         online = true
         ev.emit(keyOnline) //先喚醒等待上線者, 不受對外connect監聽器之數量與其拋錯影響
-        ev.emit('connect')
+        emit('connect')
     })
 
     //reconnect, 自動重連期間每次retry都會觸發一次
     client.on('reconnect', () => {
         // console.log(`client reconnect`, clientId)
-        ev.emit('reconnect')
+        emit('reconnect')
     })
 
     //subscribe
@@ -343,7 +356,7 @@ function WPubsubClient(opt = {}) {
         catch (err) {
             console.log(err)
         }
-        ev.emit('message', { topic, message: _message })
+        emit('message', { topic, message: _message })
     })
 
     // //simplifyError
@@ -360,7 +373,7 @@ function WPubsubClient(opt = {}) {
     //error
     client.on('error', (err) => {
         // console.log(`client error`, clientId, err.message)
-        ev.emit('error', err)
+        emit('error', err)
         // ev.emit('error', simplifyError(err), err)
     })
 
@@ -368,21 +381,21 @@ function WPubsubClient(opt = {}) {
     client.on('offline', () => {
         // console.log(`client offline`, clientId)
         online = false
-        ev.emit('offline')
+        emit('offline')
     })
 
     //close
     client.on('close', () => {
         // console.log(`client close`, clientId)
         online = false
-        ev.emit('close')
+        emit('close')
     })
 
     //end, 呼叫client.end()後觸發
     client.on('end', () => {
         // console.log(`client end`, clientId)
         online = false
-        ev.emit('end')
+        emit('end')
     })
 
     //clear

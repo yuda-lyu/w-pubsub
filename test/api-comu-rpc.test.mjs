@@ -592,6 +592,62 @@ describe('api-comu-rpc', function() {
         }
     })
 
+    //DOMException之code為原型存取器: 遮罩副本須仍可讀(wsemi 1.9.109起), 否則整個值傳不過去(排程第1014項)
+    it('R-COMU-04o: 訊息含憑證(token、網址帳密)之DOMException於拒絕值、成功值、input與Error之cause皆遮罩後照傳(name、message、code保留); 不可序列化者退回基本欄位含code', async function() {
+        //[原訊息, 遮罩後訊息, name, 該name之code]; 各取不同之code(含0), 證明code來自原物件
+        let msgs = [
+            [`aborted ${token}`, 'aborted ***', 'AbortError', 20],
+            ['fetch https://alice:p4ssw0rd@db.example.invalid/x failed', 'fetch https://***@db.example.invalid/x failed', 'DataCloneError', 25],
+            [`encode ${token}`, 'encode ***', 'EncodingError', 0],
+        ]
+        let mk = (i) => new DOMException(msgs[i][0], msgs[i][2])
+        let mkBox = (i) => new Error('outer', { cause: mk(i) })
+        let got = null
+        let svc = await startService('svc-04o', ['rej', 'res', 'inp', 'rejbig'], ({ func, input, pm }) => {
+            if (func === 'rej') {
+                pm.reject(input.cause ? mkBox(input.i) : mk(input.i))
+            }
+            else if (func === 'res') {
+                pm.resolve({ d: mk(input.i), e: mkBox(input.i) })
+            }
+            else if (func === 'inp') {
+                got = input
+                pm.resolve('ok')
+            }
+            else {
+                let d = mk(input.i)
+                d.big = 1n
+                pm.reject(d)
+            }
+        })
+        let req = await startReq()
+        try {
+            for (let i of [0, 1, 2]) {
+                let want = { name: msgs[i][2], message: msgs[i][1], code: msgs[i][3] }
+                let wantBox = { name: 'Error', message: 'outer', cause: want }
+
+                let e1 = await expectReject(req.reqServiceFunc('svc-04o', 'rej', { i }), 8000, `04o-rej-${i}`)
+                assert.strict.deepStrictEqual(e1, want, `拒絕值 i=${i}`)
+                let e2 = await expectReject(req.reqServiceFunc('svc-04o', 'rej', { i, cause: true }), 8000, `04o-cause-${i}`)
+                assert.strict.deepStrictEqual(e2, wantBox, `拒絕值之cause i=${i}`)
+
+                let r = await guard(req.reqServiceFunc('svc-04o', 'res', { i }), 8000, `04o-res-${i}`)
+                assert.strict.deepStrictEqual(r, { d: want, e: wantBox }, `成功值 i=${i}`)
+
+                got = null
+                await guard(req.reqServiceFunc('svc-04o', 'inp', { d: mk(i), e: mkBox(i) }), 8000, `04o-inp-${i}`)
+                assert.strict.deepStrictEqual(got, { d: want, e: wantBox }, `input i=${i}`)
+
+                let e3 = await expectReject(req.reqServiceFunc('svc-04o', 'rejbig', { i }), 8000, `04o-rejbig-${i}`)
+                assert.strict.deepStrictEqual(e3, want, `不可序列化之退路 i=${i}`)
+            }
+        }
+        finally {
+            await clearQuiet(req)
+            await clearQuiet(svc)
+        }
+    })
+
     //---- R-COMU-05: 不可序列化者之處置 ----
 
     it('R-COMU-05a: resolve值為BigInt時reject固定訊息(invalid result)', async function() {
