@@ -1,6 +1,6 @@
 {
   "name": "w-pubsub",
-  "version": "1.0.95",
+  "version": "1.0.96",
   "description": "MQTT之發布訂閱伺服端、用戶端與服務調用套件",
   "main": "dist/w-pubsub-server.umd.js",
   "dependencies": {

@@ -831,17 +831,34 @@ describe('api-comu-rpc', function() {
     })
 
     it('R-COMU-05l: 一次編碼內同一Error只轉換一次(重複引用、自指、互指), 循環不靠遞迴到堆疊溢位', async function() {
-        //以Error子類別原型上之name存取器計次: 本套件每轉換一個Error(轉一般物件)與退回基本欄位各讀一次, 遮罩(wsemi)不讀;
-        //各案之讀取次數互相比較(不釘絕對值), 循環案之次數不得超過「同個數之非循環Error」之次數
-        let reads = 0
+        //只計本套件自身之行為: 以呼叫端篩選, 相依函式庫(遮罩wsemi)之呼叫不計.
+        //不以屬性讀取次數計: 遮罩讀哪些屬性、讀幾次不屬本套件之規格(其遮罩副本亦可把原型上之name定義為自有屬性, 本套件讀副本時即不觸發原型之存取器)
+        let calledBySrc = (fnSpy) => {
+            let h = {}
+            Error.captureStackTrace(h, fnSpy) //fnSpy為替身本身: 堆疊首個at列即其呼叫端
+            let caller = h.stack.split('\n').find((s) => s.trim().startsWith('at ')) || ''
+            return caller.includes('/src/WPubsubClientComu.mjs')
+        }
+        //轉換: errToObj以Object.keys列舉被轉換之Error; 紀錄為該Error之message首詞(逐一對應各Error)
+        let recordConversion = (_, [o]) => {
+            return o instanceof Error && calledBySrc(Object.keys) ? String(o.message).split(' ')[0] : null
+        }
+        //循環之偵測: 記錄本套件呼叫JSON.stringify所拋錯誤之name(偵測到循環為TypeError, 遞迴到堆疊溢位為RangeError)
+        let thrown = []
+        let origStringify = JSON.stringify
+        let spyStringify = function(...args) {
+            try {
+                return origStringify.apply(this, args)
+            }
+            catch (err) {
+                if (calledBySrc(spyStringify)) {
+                    thrown.push(err.name)
+                }
+                throw err
+            }
+        }
         class CountedError extends Error {}
-        Object.defineProperty(CountedError.prototype, 'name', {
-            get() {
-                reads++
-                return 'CountedError'
-            },
-            configurable: true,
-        })
+        CountedError.prototype.name = 'CountedError'
         //message含broker token: 遮罩後為與原值不同一之副本(此時以原值查與以副本查為兩條不同之路徑)
         let msg = (s) => `${s} ${token}`
         let svc = await startService('svc-05l', ['one', 'dup', 'single', 'big', 'self', 'pair', 'selfRes', 'pairRes'], ({ func, pm }) => {
@@ -882,10 +899,13 @@ describe('api-comu-rpc', function() {
             }
         })
         let req = await startReq()
+        let spy = spyMethod(Object, 'keys', recordConversion)
+        JSON.stringify = spyStringify
         let run = async(func, bReject) => {
-            reads = 0
+            spy.calls.length = 0
+            thrown.length = 0
             let r = bReject ? await expectReject(req.reqServiceFunc('svc-05l', func, {}), 8000, `05l-${func}`) : await guard(req.reqServiceFunc('svc-05l', func, {}), 8000, `05l-${func}`)
-            return { r, n: reads }
+            return { r, converted: spy.calls.filter((c) => c !== null).sort(), thrown: [...thrown] }
         }
         try {
             let one = await run('one', false)
@@ -908,19 +928,26 @@ describe('api-comu-rpc', function() {
             assert.strict.deepStrictEqual(selfRes.r, 'invalid result: must be serializable to JSON')
             assert.strict.deepStrictEqual(pairRes.r, 'invalid result: must be serializable to JSON')
 
-            //次數: 校準須成立(計次有效, 退回基本欄位多讀一次)
-            assert.ok(one.n >= 1, `轉換一個Error須讀name: ${one.n}`)
-            assert.ok(single.n >= 1 && big.n > single.n, `退回基本欄位須多讀一次: single=${single.n} big=${big.n}`)
+            //轉換次數: 每個Error各一次(單一Error之紀錄同時校準計次有效)
+            assert.strict.deepStrictEqual(one.converted, ['one'], `單一Error轉換一次: [${one.converted}]`)
             //同一Error於一次編碼內被引用兩次, 只轉換一次
-            assert.strict.deepStrictEqual(dup.n, one.n, `重複引用不得再轉換: dup=${dup.n} one=${one.n}`)
-            //自指: 只轉換一次後即由JSON.stringify偵測循環(次數同「單一不可序列化Error」); 互指: 兩個Error各一次
-            assert.ok(self.n <= big.n, `自指不得多轉換: self=${self.n} big=${big.n}`)
-            assert.ok(pair.n <= big.n + single.n, `互指不得多轉換: pair=${pair.n} big=${big.n} single=${single.n}`)
-            //成功值內之循環: 自指只轉換一次(同單一Error)、互指兩個Error各一次
-            assert.ok(selfRes.n <= one.n, `成功值內自指不得多轉換: selfRes=${selfRes.n} one=${one.n}`)
-            assert.ok(pairRes.n <= 2 * one.n, `成功值內互指不得多轉換: pairRes=${pairRes.n} one=${one.n}`)
+            assert.strict.deepStrictEqual(dup.converted, ['dup'], `重複引用不得再轉換: [${dup.converted}]`)
+            //拒絕值: 不可序列化而退回基本欄位者不再轉換; 自指只轉換一次、互指兩個Error各一次(遞迴到堆疊溢位時次數未必增加, 故下方另以所拋錯誤驗)
+            assert.strict.deepStrictEqual(single.converted, ['single'], `拒絕值之單一Error轉換一次: [${single.converted}]`)
+            assert.strict.deepStrictEqual(big.converted, ['big'], `退回基本欄位不得再轉換: [${big.converted}]`)
+            assert.strict.deepStrictEqual(self.converted, ['self'], `自指不得多轉換: [${self.converted.slice(0, 6)}] 共${self.converted.length}次`)
+            assert.strict.deepStrictEqual(pair.converted, ['pair', 'pair-b'], `互指不得多轉換: [${pair.converted.slice(0, 6)}] 共${pair.converted.length}次`)
+            //成功值內之循環: 自指只轉換一次、互指兩個Error各一次
+            assert.strict.deepStrictEqual(selfRes.converted, ['selfRes'], `成功值內自指不得多轉換: [${selfRes.converted.slice(0, 6)}] 共${selfRes.converted.length}次`)
+            assert.strict.deepStrictEqual(pairRes.converted, ['pairRes', 'pairRes-b'], `成功值內互指不得多轉換: [${pairRes.converted.slice(0, 6)}] 共${pairRes.converted.length}次`)
+            //循環不靠遞迴到堆疊溢位: 四種循環各由JSON.stringify偵測一次
+            for (let [desc, x] of [['自指', self], ['互指', pair], ['成功值內自指', selfRes], ['成功值內互指', pairRes]]) {
+                assert.strict.deepStrictEqual(x.thrown, ['TypeError'], `${desc}之循環不得靠遞迴到堆疊溢位: [${x.thrown}]`)
+            }
         }
         finally {
+            JSON.stringify = origStringify
+            spy.restore()
             await clearQuiet(req)
             await clearQuiet(svc)
         }
