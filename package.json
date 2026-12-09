@@ -1,6 +1,6 @@
 {
   "name": "w-pubsub",
-  "version": "1.0.98",
+  "version": "1.0.99",
   "description": "MQTT之發布訂閱伺服端、用戶端與服務調用套件",
   "main": "dist/w-pubsub-server.umd.js",
   "dependencies": {
@@ -9,7 +9,7 @@
     "aedes-persistence-level": "^9.2.0",
     "level": "^10.0.0",
     "mqtt": "^5.17.0",
-    "wsemi": "^1.9.110"
+    "wsemi": "^1.9.111"
   },
   "devDependencies": {
     "w-package-tools": "^1.1.40"
