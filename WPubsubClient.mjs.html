@@ -51,6 +51,7 @@
 import get from 'lodash-es/get.js'
 import isestr from 'wsemi/src/isestr.mjs'
 import isstr from 'wsemi/src/isstr.mjs'
+import isPlainObj from 'wsemi/src/isPlainObj.mjs'
 import getOptReader from 'wsemi/src/getOptReader.mjs'
 import j2o from 'wsemi/src/j2o.mjs'
 import evem from 'wsemi/src/evem.mjs'
@@ -90,14 +91,16 @@ function chkUrl(url) {
 }
 
 
-//snapTopic, subscribe與unsubscribe之topic引數(字串、字串陣列、或subscribe之{主題:{qos}}物件)取呼叫當下之淺副本:
-//主題清單(陣列之項、物件之鍵)固定, 等待上線期間呼叫端增刪不影響, 檢查之主題即送出之主題(各主題之{qos}物件仍為原參考)
+//snapTopic, subscribe與unsubscribe之topic引數(字串、字串陣列、或subscribe之{主題:{qos}}物件)取呼叫當下之副本:
+//陣列複製其項, 一般物件(isPlainObj)複製其自有可列舉屬性且各主題之選項物件(值為一般物件者)亦各複製一層, 其餘(字串與非一般物件)原樣回傳以保留型別供檢查(errTopicSub, errTopicUnsub)判定;
+//主題清單(陣列之項、物件之鍵)與各主題之選項固定, 等待上線期間呼叫端增刪或改寫不影響, 檢查之主題與選項即送出之主題與選項
+//以Object.fromEntries建立副本(定義自有屬性, 鍵為__proto__亦不改動副本之原型)
 function snapTopic(topic) {
     if (Array.isArray(topic)) {
         return topic.slice()
     }
-    if (topic !== null &amp;&amp; typeof topic === 'object') {
-        return { ...topic }
+    if (isPlainObj(topic)) {
+        return Object.fromEntries(Object.entries(topic).map(([k, v]) => [k, isPlainObj(v) ? { ...v } : v]))
     }
     return topic
 }
@@ -117,6 +120,77 @@ function errTopicLong(topic) {
 }
 
 
+//errTopicUnsub, unsubscribe之topic引數須為非空字串, 或非空字串之陣列, 否則回固定訊息(陣列之項帶索引, 不含引數之值), 合格者回空字串; 先於errTopicLong檢查
+//mqtt.js之unsubscribe只收字串與字串陣列(不收subscribe之{主題:{qos}}物件形式): 物件、數字、布林、bigint、symbol、包裝字串、類陣列物件、Date、Map與空字串(含陣列之空字串項)
+//使mqtt.js產生空或無效之取消清單, mqtt-packet銷毀連線(該呼叫reject Connection closed, 隨後重連), null、undefined與陣列之非字串項則以原生TypeError reject, 故不交給mqtt.js
+//topic為snapTopic之副本; 陣列之空洞(該索引無值)與非字串項同為無效項; 空陣列不在此檢查(mqtt.js以Error reject, 不送出, 連線不中斷)
+function errTopicUnsub(topic) {
+    if (isstr(topic)) {
+        return isestr(topic) ? '' : 'invalid topic: must be a non-empty string'
+    }
+    if (!Array.isArray(topic)) {
+        return 'invalid topic: must be a string or an array of strings'
+    }
+    for (let i = 0; i &lt; topic.length; i++) {
+        if (!isestr(topic[i])) {
+            return `invalid topic[${i}]: must be a non-empty string`
+        }
+    }
+    return ''
+}
+
+
+//isQos, QoS須為數字0、1或2(mqtt.js對其他數字不報錯而靜默以0訂閱, 對非數字則產生無效封包而銷毀連線)
+function isQos(v) {
+    return v === 0 || v === 1 || v === 2
+}
+
+
+//errTopicSub, subscribe之topic引數須為非空字串、非空字串之陣列, 或{主題:{qos}}之一般物件(isPlainObj; 鍵為非空字串, 值為一般物件且其qos為0、1或2), 否則回固定訊息(陣列之項帶索引, 不含引數之值), 合格者回空字串; 先於errTopicLong檢查
+//物件形式之鍵resubscribe為mqtt.js之旗標(非主題), 不檢查; 各主題選項之其餘鍵(nl, rap, rh等)不檢查
+//mqtt.js對空字串、包裝字串、陣列之空字串項與包裝字串項、物件之空鍵、值非一般物件(含{}、數字、字串、布林、陣列、函數)或qos非數字之選項、類陣列物件產生無效之訂閱清單, mqtt-packet銷毀連線(該呼叫reject Connection closed,
+//且訂閱清單已記入mqtt.js之重訂清單, 每次重連都再送出而反覆斷線), null、undefined與陣列之非字串項則以原生TypeError reject, 數字、布林、Date、Map等以Error reject, 故不交給mqtt.js
+//topic為snapTopic之副本; 陣列之空洞(該索引無值)與非字串項同為無效項; 空陣列與無主題之物件({}、僅有resubscribe)不在此檢查(mqtt.js以Error reject, 不送出, 連線不中斷)
+function errTopicSub(topic) {
+    if (isstr(topic)) {
+        return isestr(topic) ? '' : 'invalid topic: must be a non-empty string'
+    }
+    if (Array.isArray(topic)) {
+        for (let i = 0; i &lt; topic.length; i++) {
+            if (!isestr(topic[i])) {
+                return `invalid topic[${i}]: must be a non-empty string`
+            }
+        }
+        return ''
+    }
+    if (isPlainObj(topic)) {
+        for (let [k, v] of Object.entries(topic)) {
+            if (k === 'resubscribe') {
+                continue
+            }
+            if (!isestr(k)) {
+                return 'invalid topic: must be a non-empty string'
+            }
+            if (!isPlainObj(v) || !isQos(v.qos)) {
+                return 'invalid topic: must be an object whose values are objects with qos 0, 1 or 2'
+            }
+        }
+        return ''
+    }
+    return 'invalid topic: must be a string, an array of strings or a { topic: { qos } } object'
+}
+
+
+//errSubQos, subscribe之第2引數qos須為0、1或2, 否則回固定訊息, 合格者回空字串; 於errTopicSub與errTopicLong之後檢查
+//只用於字串與字串陣列形式(物件形式以各主題之qos為準, mqtt.js不使用第2引數, 故不檢查)
+function errSubQos(topic, qos) {
+    if (isPlainObj(topic) || isQos(qos)) {
+        return ''
+    }
+    return 'invalid qos: must be one of 0, 1, 2'
+}
+
+
 /**
  * 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能
  *
@@ -125,15 +199,31 @@ function errTopicLong(topic) {
  *
  * `publish` 之 topic 須為非空字串、不含萬用字元 `+` 或 `#`、UTF-8 長度不超過 65535 位元組，無效即於等待上線前 reject 固定字串
  * `'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'`（mqtt.js 不檢查發布 topic，broker 拒收後會無限重送並使 `clear()` 永不返回）。
+ * `publish` 之第 3 引數 `qos` 須為 0、1 或 2（未給或 `undefined` 為 2；與 `subscribe` 之 `qos` 同一判定），其餘於等待上線前 reject 固定字串 `'invalid qos: must be one of 0, 1, 2'`，不送出、連線不中斷，訊息不含引數之值
+ * （mqtt.js 對 3、-1、1.5、`true`、`{}`、函數、字串 `'x'` 與 `'3'` 等以原生 TypeError reject；對 `null`、`''`、`NaN`、`false`、`0n` 以 QoS 0 送出，對 `'1'`、`'2'`、`[1]`、`[2]`、`new Number(1)`、`1n` 等以該 QoS 送出，皆靜默 resolve；`'0'`、`[0]`、`new Number(0)` 亦 resolve，但封包畸形而未送達，其後同一連線之下一封包會被 broker 誤讀而斷線）；檢查依序為 topic、`qos`，其後才處理 msg。
  *
  * `subscribe`、`unsubscribe` 之 topic（字串、字串陣列；`subscribe` 另可為 `{ 主題: { qos } }` 物件）任一主題之 UTF-8 長度超過 65535 位元組時，整批不送出，於等待上線前 reject 固定字串
- * `'invalid topic: must be a string of at most 65535 bytes'`（陣列帶索引：`'invalid topic[1]: ...'`），不含主題本身。主題清單（陣列之項、物件之鍵）取呼叫當下之副本，其後增刪不影響送出之主題。
+ * `'invalid topic: must be a string of at most 65535 bytes'`（陣列帶索引：`'invalid topic[1]: ...'`），不含主題本身。主題清單（陣列之項、物件之鍵）與各主題之選項（物件之值）取呼叫當下之副本，其後增刪或改寫不影響送出之內容。
+ *
+ * `subscribe` 之 topic 只收非空字串、非空字串之陣列，或 `{ 主題: { qos } }` 之一般物件（鍵為非空字串，值為一般物件且其 `qos` 為 0、1 或 2；其餘選項鍵不檢查，mqtt.js 之旗標鍵 `resubscribe` 不是主題）；
+ * 第 2 引數 `qos` 須為 0、1 或 2（未給為 2；只用於字串與字串陣列形式，物件形式以各主題之 `qos` 為準而不檢查此引數）。mqtt.js 對其餘引數不報錯：多數產生無效之訂閱封包而使連線被銷毀並反覆重連，`qos` 為 3、-1、1.5、NaN 者則靜默以 QoS 0 訂閱，故於等待上線前即 reject 固定字串、整批不送出、連線不中斷，訊息不含引數之值：
+ * topic 非字串、陣列與一般物件者（數字、布林、bigint、symbol、函數、包裝字串、`Date`、`Map`、`Set`、類別實例、`null`、`undefined`）reject
+ * `'invalid topic: must be a string, an array of strings or a { topic: { qos } } object'`；空字串或物件之空鍵 reject `'invalid topic: must be a non-empty string'`；
+ * 陣列之項非非空字串（含空洞）reject `'invalid topic[1]: must be a non-empty string'`（帶索引）；物件之值非一般物件（`null`、`undefined`、原始值、陣列、函數）或其 `qos` 非 0、1、2（含未給）reject
+ * `'invalid topic: must be an object whose values are objects with qos 0, 1 or 2'`；`qos` 引數無效 reject `'invalid qos: must be one of 0, 1, 2'`。檢查依序為型別與選項、超長、`qos` 引數；
+ * 空陣列與無主題之物件（`{}`、僅有 `resubscribe`）維持由 mqtt.js 以 Error reject（不送出、連線不中斷；尚未上線時先等待上線，萬用字元位置不合之主題如 `a#b` 亦由 mqtt.js 判定）。
+ *
+ * `unsubscribe` 之 topic 只收非空字串或非空字串之陣列（mqtt.js 之取消訂閱不收 `subscribe` 之 `{ 主題: { qos } }` 物件形式，給了會使連線被中斷）：
+ * 非字串且非陣列者（物件、數字、布林、bigint、symbol、函數、包裝字串、類陣列物件、`Date`、`Map`、`null`、`undefined`）reject 固定字串
+ * `'invalid topic: must be a string or an array of strings'`；空字串 reject `'invalid topic: must be a non-empty string'`；
+ * 陣列之項非非空字串（含空洞）reject `'invalid topic[1]: must be a non-empty string'`（帶索引）；皆於等待上線前 reject、不送出、連線不中斷，訊息不含引數之值。
+ * 檢查先於上述之超長檢查；空陣列維持由 mqtt.js 以 Error reject（不送出、連線不中斷）。
  *
  * 事件監聽器（`connect`、`reconnect`、`message`、`error`、`offline`、`close`、`end`）彼此隔離：一個監聽器同步拋錯或其回傳之 Promise 被 reject（如 async 監聽器），其餘監聽器照呼叫，
  * 收訊、重連與 `clear()` 照常。除 `error` 外之事件，拋出值原樣以 `error` 事件交給 `error` 監聽者；沒有 `error` 監聽者，或拋錯者即 `error` 監聽器時，只以 `console.error` 輸出安全摘要 `{ errType, errCode }`（不含訊息）。
  *
  * opt須為一般物件(原型為Object.prototype或null), 只讀其自有屬性; 一般之鍵給了而無效即改用預設(opt.debug為true時另輸出警告, 不含傳入之值).
- * 連線目標(opt.url, opt.port)、憑證(opt.token)與身分(opt.clientId)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於任何連線.
+ * 連線目標(opt.url, opt.port)、憑證(opt.token, 含超過65535位元組者)與身分(opt.clientId)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於任何連線.
  *
  * Session: 指定 `opt.clientId` 者以持久 session 連線（clean 為 false：斷線期間之 QoS 1/2 訊息於同 clientId 重連後補收，結束後 broker 保留其訂閱）；
  * 未指定者自動產生 clientId 並以 clean session 連線（重連時不續用舊 session：斷線期間發布之訊息不補收，結束後 broker 不保留其訂閱與排隊）。
@@ -141,7 +231,7 @@ function errTopicLong(topic) {
  * @param {Object} [opt={}] - 設定選項
  * @param {String} [opt.url='mqtt://localhost'] - MQTT broker 連線 URL, 須恰為&lt;協定>://&lt;主機>(主機為名稱、IPv4或[IPv6]), 協定限 mqtt、mqtts、tcp、ssl、tls、ws、wss(瀏覽器端實際以WebSocket連線: mqtts、ssl、tls、wss加密, 其餘不加密), 不得帶帳密、埠、路徑、查詢或錨點; 給了而無效即拒絕建構
  * @param {Number|String} [opt.port=8080] - Broker 連線 port, 整數1~65535(可為數字字串), 給了而無效即拒絕建構
- * @param {String} [opt.token=''] - 連線時用來驗證的 Token, 字串(空字串代表不帶憑證), 給了而非字串即拒絕建構
+ * @param {String} [opt.token=''] - 連線時用來驗證的 Token, 字串(空字串代表不帶憑證), UTF-8 至多 65535 位元組(MQTT 字串欄位長度上限), 給了而非字串或超長即拒絕建構(訊息固定, 不含 token)
  * @param {String} [opt.clientId] - 指定 Client ID(非空字串, 不得含 +、# 或 /, UTF-8 至多 65523 位元組), 給了而無效即拒絕建構; 未給(undefined、null)則自動產生(cl- 開頭)並以 clean session 連線
  * @param {Number|String} [opt.timeReconnect=2000] - 斷線後重新連線的間隔時間（毫秒）, 整數1~2147483647, 無效者改用預設 2000
  * @param {Boolean} [opt.debug=false] - 是否於一般之鍵改用預設時輸出警告
@@ -259,8 +349,9 @@ function WPubsubClient(opt = {}) {
     //port, 連線目標, 給了而無效即拒絕建構(改用預設會使憑證與訊息送往另一埠)
     let port = rd.strictInt('port', 8080, { use: 'port' }, 'an integer from 1 to 65535')
 
-    //token, 憑證, 給了而非字串即拒絕建構(空字串為合法值, 代表不帶憑證)
-    let token = rd.strict('token', '', isstr, 'a string')
+    //token, 憑證, 給了而非字串或UTF-8超過65535位元組即拒絕建構(空字串為合法值, 代表不帶憑證; 訊息固定, 不含token)
+    //token進入CONNECT封包之username欄, 欄位長度以2位元組記錄, 超長者無法編碼(連線停在半個封包, 其後行程以未捕捉例外結束, 見chkByteLen)
+    let token = rd.strict('token', '', (v) => isstr(v) &amp;&amp; chkByteLen(v), 'a string of at most 65535 bytes')
 
     //clientId, 身分, 給了而無效即拒絕建構(改用自動產生之id會使持久session與離線補收靜默失效); 須為非空字串且不含+、#、/、至多65523位元組(chkClientId)
     //未給(undefined、null)即自動產生, 並以clean session連線(bAutoId)
@@ -353,9 +444,9 @@ function WPubsubClient(opt = {}) {
         //1, 至少送一次, 保證送到但可能重複送
         //2, 剛好送一次, 保證只送一次且不重複
 
-        //topic, 超長者先於等上線reject(mqtt.js無法編碼, 見errTopicLong)
+        //topic, 只收非空字串、非空字串之陣列與{主題:{qos}}之一般物件(errTopicSub), 其後之超長者(errTopicLong)與qos(errSubQos)同; 無效者先於等上線reject, 不送出(mqtt.js會銷毀連線)
         let tp = snapTopic(topic)
-        let msgBad = errTopicLong(tp)
+        let msgBad = errTopicSub(tp) || errTopicLong(tp) || errSubQos(tp, qos)
         if (msgBad) {
             return Promise.reject(msgBad)
         }
@@ -386,9 +477,9 @@ function WPubsubClient(opt = {}) {
     //unsubscribe
     let unsubscribe = async(topic) => {
 
-        //topic, 超長者先於等上線reject(同subscribe)
+        //topic, 只收非空字串或非空字串之陣列(errTopicUnsub), 其後之超長者同subscribe; 無效者先於等上線reject, 不送出(mqtt.js會銷毀連線)
         let tp = snapTopic(topic)
-        let msgBad = errTopicLong(tp)
+        let msgBad = errTopicUnsub(tp) || errTopicLong(tp)
         if (msgBad) {
             return Promise.reject(msgBad)
         }
@@ -422,6 +513,11 @@ function WPubsubClient(opt = {}) {
         //topic, 先於等上線: 無效之topic會使broker拒收並無限重送, 且clear()永不返回
         if (!chkTopicPub(topic)) {
             return Promise.reject('invalid topic: must be a non-empty string without + or # of at most 65535 bytes')
+        }
+
+        //qos, 次於topic且先於等上線與msg之處理, 與subscribe同以isQos判定: mqtt.js對3、-1、1.5、true、{}、函數、'x'、'3'等以原生TypeError reject, 對null、NaN、'1'、[1]、1n等靜默resolve並照常送出, 對'0'、[0]、new Number(0)則resolve但封包畸形
+        if (!isQos(qos)) {
+            return Promise.reject('invalid qos: must be one of 0, 1, 2')
         }
 
         //wait online
@@ -545,7 +641,7 @@ export default WPubsubClient
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Sat Dec 12 2026 02:11:18 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Sat Dec 12 2026 06:06:41 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>
