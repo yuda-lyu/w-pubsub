@@ -827,10 +827,12 @@ describe('api-comu-rpc', function() {
 
     it('R-COMU-05j: 回應不可序列化之記錄只含本地func名, 不含線上傳入之func', async function() {
         let svc = await startService('svc-05j', ['localf'], ({ pm }) => pm.resolve(1n))
-        let raw = await startClientConnected({ url, port, token, clientId: nextId('raw'), timeReconnect: 300 })
+        let rawId = nextId('raw')
+        let raw = await startClientConnected({ url, port, token, clientId: rawId, timeReconnect: 300 })
         let log = captureLog()
         try {
-            await raw.wpc.publish('svc-05j:localf', { func: 'WIRE-FUNC-SENTINEL', id: 'w1', mode: 'input', input: {} }, 1)
+            //請求須帶有效之replyTo(R-COMU-08)才會被執行
+            await raw.wpc.publish('svc-05j:localf', { func: 'WIRE-FUNC-SENTINEL', id: 'w1', mode: 'input', input: {}, replyTo: `wpubsub/res/${rawId}` }, 1)
             await log.waitText('not serializable to JSON')
             assert.ok(log.texts.includes('procInput output of func[localf] is not serializable to JSON'), `記錄須含本地func名: ${log.texts.join(' | ')}`)
             assert.ok(!log.texts.some((s) => s.includes('WIRE-FUNC-SENTINEL')), 'console不得含線上傳入之func')
@@ -1319,10 +1321,12 @@ describe('api-comu-rpc', function() {
             for (let c of cases) {
                 let o = pending(req.reqServiceFunc('svc-06j', 'f', {}, { timeout: c.timeout }))
                 let got = await guard(raw.inbox.waitMatch(isNewInput), 8000, `06j-${c.desc}-input`)
-                let id = got.find(isNewInput).message.id
+                let mIn = got.find(isNewInput).message
+                let id = mIn.id
                 seen.add(id)
+                //回應發至請求所帶之replyTo(呼叫端之收件topic, R-COMU-08)
                 if (c.state) {
-                    await raw.wpc.publish(topic, { func: 'f', id, mode: 'output', output: { state: c.state, msg: 'v' } }, 1)
+                    await raw.wpc.publish(mIn.replyTo, { func: 'f', id, mode: 'output', output: { state: c.state, msg: 'v' } }, 1)
                 }
                 await guard(o.done, 8000, `06j-${c.desc}-settle`)
                 assert.strict.deepStrictEqual(o.settled, c.expect, c.desc)
@@ -1330,7 +1334,7 @@ describe('api-comu-rpc', function() {
                 //了結後等待者已清除: 同id之後到回應走無等待者路徑(mode無效者記錄invalid mode); 若仍留等待者則靜默reject而無記錄
                 let log = captureLog()
                 try {
-                    await raw.wpc.publish(topic, { func: 'f', id, mode: 'bogus' }, 1)
+                    await raw.wpc.publish(mIn.replyTo, { func: 'f', id, mode: 'bogus' }, 1)
                     await log.waitText('invalid mode', 3000)
                 }
                 finally {
@@ -1453,7 +1457,7 @@ describe('api-comu-rpc', function() {
         }
     })
 
-    it('R-COMU-06n: 請求與回應之發布、請求與服務端之訂閱皆以QoS 2', async function() {
+    it('R-COMU-06n: 請求與回應之發布、服務端(請求topic)與調用端(收件topic)之訂閱皆以QoS 2', async function() {
         let spyPub = spyMethod(mqtt.MqttClient.prototype, 'publish')
         let spySub = spyMethod(mqtt.MqttClient.prototype, 'subscribe')
         let svc = null
@@ -1463,18 +1467,23 @@ describe('api-comu-rpc', function() {
             req = await startReq()
             let r = await guard(req.reqServiceFunc('svc-06n', 'f', {}), 8000, '06n')
             assert.strict.deepStrictEqual(r, 'ok-06n')
-            let isMode = (a, mode) => a[0] === 'svc-06n:f' && a[1] && String(a[1]).includes(`"mode":"${mode}"`)
-            let inputs = spyPub.calls.filter((a) => isMode(a, 'input'))
-            let outputs = spyPub.calls.filter((a) => isMode(a, 'output'))
+            let isMode = (a, mode) => a[1] && String(a[1]).includes(`"mode":"${mode}"`)
+            let inputs = spyPub.calls.filter((a) => a[0] === 'svc-06n:f' && isMode(a, 'input'))
             assert.ok(inputs.length >= 1, '須有請求之發布')
+            //回應發至請求所帶之replyTo(調用端之收件topic, R-COMU-08)
+            let replyTo = JSON.parse(String(inputs[0][1])).__msg__.replyTo
+            assert.ok(typeof replyTo === 'string' && replyTo.startsWith('wpubsub/res/'), '請求須帶收件topic之replyTo')
+            let outputs = spyPub.calls.filter((a) => a[0] === replyTo && isMode(a, 'output'))
             assert.ok(outputs.length >= 1, '須有回應之發布')
             for (let a of [...inputs, ...outputs]) {
                 assert.ok(a[2] && a[2].qos === 2, `發布須QoS 2: ${util.inspect(a[2])}`)
             }
-            //服務端與調用端各訂閱一次(調用端於首次請求時訂閱)
-            let subs = spySub.calls.filter((a) => a[0] === 'svc-06n:f')
-            assert.ok(subs.length >= 2, `須有服務端與調用端之訂閱: ${subs.length}`)
-            for (let a of subs) {
+            //服務端訂閱請求topic, 調用端於首次請求時訂閱自己之收件topic
+            let subsSvc = spySub.calls.filter((a) => a[0] === 'svc-06n:f')
+            let subsReq = spySub.calls.filter((a) => a[0] === replyTo)
+            assert.ok(subsSvc.length >= 1, `須有服務端之訂閱: ${subsSvc.length}`)
+            assert.ok(subsReq.length >= 1, `須有調用端收件topic之訂閱: ${subsReq.length}`)
+            for (let a of [...subsSvc, ...subsReq]) {
                 assert.ok(a[1] && a[1].qos === 2, `訂閱須QoS 2: ${util.inspect(a[1])}`)
             }
         }
@@ -1562,12 +1571,12 @@ describe('api-comu-rpc', function() {
                 await clearQuiet(svc)
             }
 
-            //訂閱失敗(該topic之訂閱回報錯誤): 失敗於呼叫之同一輪事件內
+            //訂閱失敗(呼叫端之收件topic之訂閱回報錯誤, R-COMU-08): 失敗於呼叫之同一輪事件內
             base = unhandled.length
             let reqSub = await startReq()
             let origSub = mqtt.MqttClient.prototype.subscribe
             mqtt.MqttClient.prototype.subscribe = function(topic, opts, cb) {
-                if (topic === `svc-06p-sub-${tag}:f`) {
+                if (typeof topic === 'string' && topic.startsWith('wpubsub/res/')) {
                     process.nextTick(() => cb(new Error('sub-fail-06p')))
                     return this
                 }
@@ -1684,7 +1693,7 @@ describe('api-comu-rpc', function() {
         }
     })
 
-    it('R-COMU-07b: 該topic之subscribe失敗時reject該錯誤且不發布請求', async function() {
+    it('R-COMU-07b: 呼叫端收件topic之subscribe失敗時reject該錯誤且不發布請求', async function() {
         let req = await startReq()
         let target = 'svc-07b:f'
         let pubCalls = []
@@ -1695,7 +1704,8 @@ describe('api-comu-rpc', function() {
         }
         let origSub = mqtt.MqttClient.prototype.subscribe
         mqtt.MqttClient.prototype.subscribe = function(topic, opts, cb) {
-            if (topic === target) {
+            //呼叫端只訂閱自己之收件topic(R-COMU-08), 使其訂閱回報錯誤
+            if (typeof topic === 'string' && topic.startsWith('wpubsub/res/')) {
                 process.nextTick(() => cb(new Error('sub-fail')))
                 return this
             }
@@ -1749,7 +1759,8 @@ describe('api-comu-rpc', function() {
             let got = await guard(raw.inbox.waitMatch((m) => m.topic === topic && m.message && m.message.mode === 'input'), 8000, `${serviceName}-input`)
             let inputMsg = got.find((m) => m.topic === topic && m.message && m.message.mode === 'input')
             let id = inputMsg.message.id
-            await raw.wpc.publish(topic, makeOutput(id), 1)
+            //回應發至請求所帶之replyTo(呼叫端之收件topic, R-COMU-08)
+            await raw.wpc.publish(inputMsg.message.replyTo, makeOutput(id), 1)
             let r = await expectReject(pmCall, 8000, `${serviceName}-reject`)
             assert.strict.deepStrictEqual(r, expectText)
             await flush()
@@ -1803,6 +1814,43 @@ describe('api-comu-rpc', function() {
         }
     })
 
+    it('R-COMU-07l: 有等待者時收件topic上之mode:input訊息(同id)被忽略、不reject亦不記錄; 其後之有效回應照常resolve', async function() {
+        //依topic分派後, 自己之請求不再回送至收件topic(07f已不經此分支); 故以raw扮演服務端, 將mode:input之訊息直接發至呼叫端之收件topic
+        let serviceName = 'svc-07l'
+        let topic = `${serviceName}:f`
+        let rawId = nextId('raw')
+        let raw = await startClientConnected({ url, port, token, clientId: rawId, timeReconnect: 300 })
+        await raw.wpc.subscribe(topic, 1)
+        await waitServerSubscribed(srv, rawId, topic)
+
+        let req = await startReq()
+        let log = captureLog()
+        try {
+            let pmCall = req.reqServiceFunc(serviceName, 'f', {})
+            let got = await guard(raw.inbox.waitMatch((m) => m.topic === topic && m.message && m.message.mode === 'input'), 8000, '07l-input')
+            let inputMsg = got.find((m) => m.topic === topic && m.message && m.message.mode === 'input')
+            let id = inputMsg.message.id
+            let replyTo = inputMsg.message.replyTo
+
+            //同一發布者、同一topic、同一QoS之訊息依序送達, 呼叫端依序處理: 先送mode:input(應忽略), 再送有效回應
+            await raw.wpc.publish(replyTo, { func: 'f', id, mode: 'input', input: { k: 'SENTINEL-IN' } }, 1)
+            await raw.wpc.publish(replyTo, { func: 'f', id, mode: 'output', output: { state: 'success', msg: 'ok-07l' } }, 1)
+
+            //規格: mode:input不了結等待者, 其後之有效回應使其resolve
+            let r = await guard(pmCall, 8000, '07l-resolve')
+            assert.strict.deepStrictEqual(r, 'ok-07l')
+            await flush()
+            await flush()
+            assert.ok(!log.texts.some((s) => s.includes('invalid')), `有等待者時mode:input不得記錄無效訊息: ${log.texts.join(' | ')}`)
+            assert.ok(!log.texts.some((s) => s.includes('SENTINEL-IN')), `console不得含該訊息之內容: ${log.texts.join(' | ')}`)
+        }
+        finally {
+            log.restore()
+            await clearQuiet(req)
+            await clearQuiet(raw.wpc)
+        }
+    })
+
     it('R-COMU-07h: 有等待者時回應之func缺漏(未給、空字串、null)或state缺漏(output缺漏、無state)即reject invalid response, 且不console回應內容', async function() {
         let cases = [
             ['nofunc', (id) => ({ id, mode: 'output', output: { state: 'success', msg: 'SENTINEL-RESP' } })],
@@ -1823,7 +1871,7 @@ describe('api-comu-rpc', function() {
     })
 
     it('R-COMU-07i: 無等待者時回應之func缺漏(未給、空字串、null、非字串), 調用端記錄invalid func(不含回應內容)', async function() {
-        //由raw扮演服務端: 調用端(無服務)之procInput不處理此topic, 記錄只可能來自其procOutput
+        //由raw扮演服務端: 回應發至調用端之收件topic(R-COMU-08), 該topic上之訊息只交procOutput, 記錄只可能來自其procOutput
         let serviceName = 'svc-07i'
         let topic = `${serviceName}:f`
         let rawId = nextId('raw')
@@ -1832,12 +1880,13 @@ describe('api-comu-rpc', function() {
         await waitServerSubscribed(srv, rawId, topic)
         let req = await startReq()
         try {
-            //先完成一次請求, 使調用端已訂閱該topic, 且其後之回應皆無等待者
+            //先完成一次請求, 使調用端已訂閱其收件topic, 且其後之回應皆無等待者
             let isInput = (m) => m.topic === topic && m.message && m.message.mode === 'input'
             let o = pending(req.reqServiceFunc(serviceName, 'f', {}, { timeout: 8000 }))
             let got = await guard(raw.inbox.waitMatch(isInput), 8000, '07i-input')
-            let id = got.find(isInput).message.id
-            await raw.wpc.publish(topic, { func: 'f', id, mode: 'output', output: { state: 'success', msg: 'v' } }, 1)
+            let mIn = got.find(isInput).message
+            let id = mIn.id
+            await raw.wpc.publish(mIn.replyTo, { func: 'f', id, mode: 'output', output: { state: 'success', msg: 'v' } }, 1)
             await guard(o.done, 8000, '07i-settle')
             assert.strict.deepStrictEqual(o.settled, { ok: true, res: 'v' })
 
@@ -1848,7 +1897,7 @@ describe('api-comu-rpc', function() {
                     if (f !== undefined) {
                         m.func = f
                     }
-                    await raw.wpc.publish(topic, m, 1)
+                    await raw.wpc.publish(mIn.replyTo, m, 1)
                     await log.waitText('invalid func', 8000)
                     assert.ok(!log.texts.some((s) => s.includes('SENTINEL-RESP')), `console不得含回應內容(${name}): ${log.texts.join(' | ')}`)
                 }
@@ -1863,7 +1912,7 @@ describe('api-comu-rpc', function() {
         }
     })
 
-    it('R-COMU-07j: 提供該topic之服務端收到mode無效之訊息即記錄invalid mode(本端有同id之等待者時, 該等待者另reject invalid response)', async function() {
+    it('R-COMU-07j: 提供該topic之服務端於請求topic收到mode無效之訊息即記錄invalid mode(本端有同id之等待者而其收件topic收到mode無效之回應時, 該等待者另reject invalid response)', async function() {
         let serviceName = 'svc-07j'
         let topic = `${serviceName}:f`
         let svc = await startService(serviceName, ['f'], () => {}) //收到請求不回應: 等待者留待raw回送之訊息了結
@@ -1876,11 +1925,14 @@ describe('api-comu-rpc', function() {
             let pmCall = svc.reqServiceFunc(serviceName, 'f', {}, { timeout: 8000 })
             let isInput = (m) => m.topic === topic && m.message && m.message.mode === 'input'
             let got = await guard(raw.inbox.waitMatch(isInput), 8000, '07j-input')
-            let id = got.find(isInput).message.id
-            await raw.wpc.publish(topic, { func: 'f', id, mode: 'bogus', output: { state: 'success', msg: 'SENTINEL-RESP' } }, 1)
+            let mIn = got.find(isInput).message
+            let id = mIn.id
+            //回應發至服務端自己之收件topic(R-COMU-08): 有等待者, 只reject、不throw
+            await raw.wpc.publish(mIn.replyTo, { func: 'f', id, mode: 'bogus', output: { state: 'success', msg: 'SENTINEL-RESP' } }, 1)
             let r = await expectReject(pmCall, 8000, '07j-reject')
             assert.strict.deepStrictEqual(r, 'invalid response')
-            //記錄來自服務端之procInput(有等待者時procOutput只reject、不throw)
+            //同一訊息發至請求topic: 記錄來自服務端之procInput
+            await raw.wpc.publish(topic, { func: 'f', id, mode: 'bogus', output: { state: 'success', msg: 'SENTINEL-RESP' } }, 1)
             await log.waitText('invalid mode', 5000)
             assert.ok(!log.texts.some((s) => s.includes('SENTINEL-RESP') || s.includes('bogus')), `console不得含訊息內容: ${log.texts.join(' | ')}`)
         }

@@ -124,3 +124,19 @@
 - **`evEmit` 回覆型之 `funSettle` 對已回覆之 pm 是空操作**:監聽器「先回覆再拋錯」由「拋出值覆蓋」變成「先前回覆勝出」,屬行為改變,要寫進 README.
 - **相依之遮罩有「不檢查只在原型存取器上之欄位」類限制時,要經真實 RPC 路徑逐型實送**才知道哪些值會原樣出去(本套件 replacer 對巢狀 Error 另行遮罩,故只有字串與非 Error 值受影響).
 
+## 服務調用之 topic 分離與 session(2026-12-11 ps927b,第一期)
+
+- **`server-listen` 不代表 broker 已建立**:`server.listen` 於建構時即執行,`Aedes.createBroker` 為 async 而晚完成;測試於 `server-listen` 後即讀 broker(`clients`、持久化)時偶發取不到(修前鏡像之 `before` 即以「須取得 broker 與持久化之實例」失敗).`captureBroker()` 另給 `ready()` 等 `createBroker` 回傳後才取用.修前紅之第一次失敗若在 `before`,先查是否測試本身之競態,再判斷修前紅.
+- **mqtt.js 之 connack 由 `connect` 事件之第一個引數取得**(`sessionPresent`);其內部 connect 處理先於使用端監聽器,`clean || !sessionPresent` 時自動重新訂閱已知之 topic,故 clean session 之收件 topic 於重連後仍在,不必自行重訂.
+- **`clean: true` 之重連使斷線前之等待者永遠等不到**:回應於斷線期間送達 broker 而無 session 可排;判定改依 connack 之 `sessionPresent`(而非「有無 clientId」),故固定 id 而 broker 遺失 session 者同樣了結.斷線時只記「曾上線後之第一次 `close`」之等待者,重連失敗之多次 `close` 不覆寫.
+- **收件 topic 延到首次調用才訂閱**:只提供服務者之訂閱維持只有請求 topic(既有 `R-COMU-02`、`pubsub_comu.test.mjs` 之訂閱序列因此不必大改);首次調用須等 SUBACK 再發布,否則回應可能先於訂閱生效而遺失.訂閱 Promise 失敗時以「仍是同一個 Promise 才清除」避免清掉之後之重試.
+- **協定改動之測試盤點以「raw 用戶端扮演一端」之案為主**:凡以 raw 用戶端發回應或請求者(`api-comu-rpc` 之 05j、06j、06n、06p、07b~j,`api-proto-key` 之 R-CLIENT-01,`api-comu` 之 PUBCOMP 閘門)皆編碼了舊協定;先 Grep `mode: 'output'`、`mode: 'input'`、`subscribe(` 於測試目錄列出,逐案判定改寫或維持.閘門之判定式改為不依 topic(以 `mode` 與 `func` 判)即與協定無關.
+- **`server-listen` 之引數新增欄位時,既有事件序列之逐位斷言要正規化**:`address` 隨機器之 IPv4／IPv6 而異,序列測試只取 `port`,`address` 另於專屬案驗.
+- **碰撞分析要找反例而不只看前綴**:`clientId` 可含 `:`,若不保留 `wpubsub/` 前綴,`serviceName` `wpubsub/res/X` 加 `func` `f` 之請求 topic 即等於 `clientId` `X:f` 之收件 topic;保留前綴後請求 topic 不可能以 `wpubsub/` 開頭.
+- **兩處 `invalid mode` 之分工隨分派改變**:修前每則訊息同時交 `procInput` 與 `procOutput`(上節〈機械變異存活者之處置〉第 3 點之前提);改為依 topic 分派後,兩處各管請求 topic 與收件 topic,07j 改為同一則訊息分別送兩種 topic.
+- **mqtt.js 之 SUBACK 拒絕(128)不帶 `code`**:mqtt 5.17.0 之 ack 處理先建帶 `code = 128` 之錯誤,其後於 client 端改包為 `ErrorWithSubackPacket(message, packet)`,`code` 遺失;斷言改看 `err.packet.granted` 含 128(訊息為 `Subscribe error: Unspecified error`).以 broker 之 `authorizeSubscribe` 回 `cb(null, null)` 即可造出 128(T-SESS-06).首版以 `err.code` 斷言而紅一次.
+- **aedes 之 `sessionPresent` 只看「有無已存之訂閱」**:aedes 1.2.0 之 connect 流程以 `subscriptionsByClient` 取訂閱,有則 `sessionPresent` 為真;固定 id 而 broker 已無其訂閱者重連時即為 false.測試要造「固定 id 而 broker 遺失 session」:以 `captureBroker` 關閘扣住重連、`cleanSubscriptions({ id })` 清其訂閱後再開閘(T-SESS-07).
+- **外審指出之缺口先寫成 `--custom` 變異再補案**:把「應被抓而未抓」之改法寫成 mutcheck 之 custom 變異(錨點取原始碼片段),補案後以 `--custom` 跑,確認新案確實殺之;避免補了案卻沒有鑑別力.
+- **查檔案行尾以 node 計 `\r\n` 數**:Git Bash 之 `grep -c $'\r$'` 對部分檔之結果不可靠(本輪誤判一次);以 node 讀檔計 `\r\n` 與 `\n` 數,或 `git ls-files --eol` 為準.本套件 README.md、src/WPubsubClient.mjs、src/WPubsubServer.mjs、srv.mjs 為 CRLF,其餘 src、test、sgud 為 LF.
+- **超過 65535 位元組之 topic 交給 mqtt.js 之 `subscribe` 會使行程結束,不是只 reject**:mqtt 5.17.0 之 `subscribe` 先把等待 SUBACK 之 Promise 登記於 `outgoing`,再 `_sendPacket`;封包無法編碼時後者同步拋 `TypeError`(呼叫端得此錯誤),但已登記之 Promise 不在其 `.catch` 範圍內,斷線時被以 `Connection closed` 拒絕而無人處理,行程以 exit 1 結束.故凡「組出之 topic」(含 `wpubsub/res/<clientId>`)皆須於交給 mqtt.js 前以 `chkTopicPub` 擋下(R-COMU-08).外審只說「會超過上限」,初評時以讀碼推論後果為「reject、不回覆」而判低,實跑探測才見行程結束——判嚴重度前先以最小探測實跑,不以讀碼推論.
+

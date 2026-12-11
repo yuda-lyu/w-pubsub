@@ -1,6 +1,8 @@
 import fs from 'fs'
 import path from 'path'
+import util from 'util'
 import { fileURLToPath } from 'url'
+import { Aedes } from 'aedes'
 import aedesPersistenceLevel from 'aedes-persistence-level'
 import WPubsubServer from '../../src/WPubsubServer.mjs'
 import WPubsubClient from '../../src/WPubsubClient.mjs'
@@ -9,6 +11,90 @@ import WPubsubClient from '../../src/WPubsubClient.mjs'
 //整合測試共用輔助: 本機起broker與client, 不連外; 以事件同步(不以固定延時偵測), 僅以逾時防止懸置
 
 let dirTools = path.dirname(fileURLToPath(import.meta.url))
+
+//真實計時器(測試啟用假時鐘時, 防懸置之上限仍用真實計時器)
+let realSetTimeout = globalThis.setTimeout
+let realClearTimeout = globalThis.clearTimeout
+
+
+//guardPm, 防懸置上限(僅防測試懸置, 不表達規格): pm於ms內未完成即拋出GUARD(...)之Error
+function guardPm(pm, ms, desc) {
+    let timer = null
+    let g = new Promise((resolve, reject) => {
+        timer = realSetTimeout(() => {
+            reject(new Error(`GUARD(${desc}; ${ms}ms內未完成)`))
+        }, ms)
+    })
+    return Promise.race([pm, g]).finally(() => {
+        realClearTimeout(timer)
+    })
+}
+
+
+//expectReject, 等待pm被reject並回傳其拒絕值; resolve或防懸置上限到期皆拋GUARD(...)之Error(不誤認為被測之reject)
+async function expectReject(pm, ms, desc) {
+    try {
+        await guardPm(pm, ms, desc)
+    }
+    catch (err) {
+        if (err instanceof Error && err.message.startsWith('GUARD(')) {
+            throw err
+        }
+        return err
+    }
+    throw new Error(`GUARD(${desc}; 應reject卻resolve)`)
+}
+
+
+//captureLog, 暫時攔截console之輸出(log, warn, error, info, debug)並記錄(非字串以util.inspect深層檢視); waitText等到出現指定子字串, waitCount等到含指定子字串之輸出達n則; 回傳{ texts, waitText, waitCount, restore }
+function captureLog() {
+    let texts = []
+    let waiters = []
+    let names = ['log', 'warn', 'error', 'info', 'debug']
+    let origs = names.map((n) => console[n])
+    let count = (sub) => texts.filter((s) => s.includes(sub)).length
+    let check = () => {
+        for (let w of waiters.slice()) {
+            if (count(w.sub) >= w.n) {
+                waiters.splice(waiters.indexOf(w), 1)
+                realClearTimeout(w.timer)
+                w.resolve()
+            }
+        }
+    }
+    let record = (...args) => {
+        let s = args.map((a) => typeof a === 'string' ? a : util.inspect(a, { depth: 10, showHidden: true })).join(' ')
+        texts.push(s)
+        check()
+    }
+    for (let n of names) {
+        console[n] = record
+    }
+    let waitCount = (sub, n, ms = 10000) => {
+        if (count(sub) >= n) {
+            return Promise.resolve()
+        }
+        return new Promise((resolve, reject) => {
+            let w = { sub, n, resolve, timer: null }
+            w.timer = realSetTimeout(() => {
+                waiters.splice(waiters.indexOf(w), 1)
+                reject(new Error(`console未出現${n}則「${sub}」(實得${count(sub)}則)`))
+            }, ms)
+            waiters.push(w)
+        })
+    }
+    let waitText = (sub, ms = 10000) => waitCount(sub, 1, ms)
+    return {
+        texts,
+        waitText,
+        waitCount,
+        restore: () => {
+            names.forEach((n, i) => {
+                console[n] = origs[i]
+            })
+        }
+    }
+}
 
 
 //sleep, 僅供injectPersistenceDelay模擬變慢之I/O, 不作為測試之同步點
@@ -73,6 +159,154 @@ function injectPersistenceDelay(opt = {}) {
         proto.setup = origSetup
         proto.outgoingEnqueueCombi = origEnqueue
         proto.incomingDelPacket = origIncomingDel
+    }
+}
+
+
+//captureBroker, 測試替身(只觀察與暫扣, 不改變產品行為): 攔截Aedes.createBroker以取得WPubsubServer內部之broker實例, 並於其handle外加新連線之閘門;
+//閘門關閉(close)期間交給broker.handle之新連線暫扣(socket維持pauseOnConnect之暫停, broker尚未讀取其CONNECT), 開啟(open)時依序交還broker處理;
+//供測試以事件閘門(而非延時)保證「某用戶端斷線期間」之發布確實發生於其重連之前; 回傳{ get(), ready(ms), close(), open(), held(), restore() }, restore須於after或finally呼叫
+//ready: 等到broker已建立(WPubsubServer於監聽後才非同步建立broker, server-listen事件不保證broker已建立)
+function captureBroker() {
+    let origCreate = Aedes.createBroker
+    if (typeof origCreate !== 'function') {
+        throw new Error('captureBroker: aedes之Aedes.createBroker不存在, 須依升級後之結構調整測試替身')
+    }
+    let st = { broker: null, closed: false, held: [] }
+    let readyWaiters = []
+    Aedes.createBroker = async function(...args) {
+        let b = await origCreate.apply(this, args)
+        let origHandle = b.handle
+        if (typeof origHandle !== 'function') {
+            throw new Error('captureBroker: broker.handle不存在, 須依升級後之結構調整測試替身')
+        }
+        b.handle = function(conn, req) {
+            if (st.closed) {
+                st.held.push([conn, req, origHandle])
+                return
+            }
+            return origHandle.call(b, conn, req)
+        }
+        st.broker = b
+        for (let w of readyWaiters.splice(0)) {
+            realClearTimeout(w.timer)
+            w.resolve(b)
+        }
+        return b
+    }
+    let ready = (ms = 15000) => {
+        if (st.broker) {
+            return Promise.resolve(st.broker)
+        }
+        return new Promise((resolve, reject) => {
+            let w = { resolve, timer: null }
+            w.timer = realSetTimeout(() => {
+                readyWaiters.splice(readyWaiters.indexOf(w), 1)
+                reject(new Error(`captureBroker: ${ms}ms內未建立broker`))
+            }, ms)
+            readyWaiters.push(w)
+        })
+    }
+    let open = () => {
+        st.closed = false
+        let hs = st.held
+        st.held = []
+        for (let [conn, req, h] of hs) {
+            h.call(st.broker, conn, req)
+        }
+    }
+    return {
+        get: () => st.broker,
+        ready,
+        close: () => {
+            st.closed = true
+        },
+        open,
+        held: () => st.held.length,
+        restore: () => {
+            Aedes.createBroker = origCreate
+            if (st.closed) {
+                open()
+            }
+        },
+    }
+}
+
+
+//capturePersistence, 測試替身(只觀察): 取aedes-persistence-level之async實作之prototype, 記錄其setup之實例(即broker所用之持久化),
+//供以outgoingStream查某clientId之離線排隊訊息數、以subscriptionsByClient查其持久訂閱; 另記錄每次outgoingEnqueueCombi(替離線之持久session排隊)完成後之對象clientId,
+//供以waitEnq(id, n)事件同步等到某clientId累計被排入n則; 回傳{ get(), countOutgoing(id), subsOf(id), countEnq(id), waitEnq(id, n, ms), restore() }
+function capturePersistence() {
+    let proto = Object.getPrototypeOf(aedesPersistenceLevel({}).asyncPersistence)
+    if (typeof proto.setup !== 'function' || typeof proto.outgoingStream !== 'function' || typeof proto.subscriptionsByClient !== 'function' || typeof proto.outgoingEnqueueCombi !== 'function') {
+        throw new Error('capturePersistence: aedes-persistence-level之async實作缺少setup, outgoingStream, subscriptionsByClient或outgoingEnqueueCombi, 須依升級後之結構調整測試替身')
+    }
+    let st = { inst: null }
+    let origSetup = proto.setup
+    proto.setup = async function(...args) {
+        st.inst = this
+        return origSetup.apply(this, args)
+    }
+    let enq = [] //每次排隊之對象clientId陣列
+    let enqWaiters = []
+    let countEnq = (id) => enq.filter((ids) => ids.includes(id)).length
+    let origCombi = proto.outgoingEnqueueCombi
+    proto.outgoingEnqueueCombi = async function(subs, packet) {
+        let r = await origCombi.call(this, subs, packet)
+        enq.push((subs || []).map((s) => s.clientId))
+        for (let w of enqWaiters.slice()) {
+            if (countEnq(w.id) >= w.n) {
+                enqWaiters.splice(enqWaiters.indexOf(w), 1)
+                realClearTimeout(w.timer)
+                w.resolve()
+            }
+        }
+        return r
+    }
+    let waitEnq = (id, n, ms = 15000) => {
+        if (countEnq(id) >= n) {
+            return Promise.resolve()
+        }
+        return new Promise((resolve, reject) => {
+            let w = { id, n, resolve, timer: null }
+            w.timer = realSetTimeout(() => {
+                enqWaiters.splice(enqWaiters.indexOf(w), 1)
+                reject(new Error(`timeout waiting enqueue for ${id} >= ${n} in ${ms}ms, got ${countEnq(id)}`))
+            }, ms)
+            enqWaiters.push(w)
+        })
+    }
+    let need = () => {
+        if (!st.inst) {
+            throw new Error('capturePersistence: 尚未取得持久化實例(須於server啟動前呼叫)')
+        }
+        return st.inst
+    }
+    //countOutgoing, 某clientId之離線排隊訊息數(QoS 2之送達中狀態PUBREL無payload, 不算入)
+    let countOutgoing = async(id) => {
+        let n = 0
+        for await (let p of need().outgoingStream({ id })) {
+            if (p.cmd === 'publish' && p.payload !== undefined) {
+                n++
+            }
+        }
+        return n
+    }
+    //subsOf, 某clientId之持久訂閱之topic(排序)
+    let subsOf = async(id) => {
+        let subs = await need().subscriptionsByClient({ id })
+        return (subs || []).map((s) => s.topic).sort()
+    }
+    return {
+        get: () => st.inst,
+        countOutgoing,
+        subsOf,
+        countEnq,
+        waitEnq,
+        restore: () => {
+            proto.setup = origSetup
+            proto.outgoingEnqueueCombi = origCombi
+        },
     }
 }
 
@@ -222,9 +456,14 @@ async function startClientConnected(opt) {
 
 
 export {
+    guardPm,
+    expectReject,
+    captureLog,
     getTmpDir,
     cleanDir,
     injectPersistenceDelay,
+    captureBroker,
+    capturePersistence,
     waitEvent,
     makeInbox,
     waitServerSubscribed,

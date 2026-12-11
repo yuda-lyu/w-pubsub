@@ -13,6 +13,7 @@ import { injectPersistenceDelay, waitEvent } from './tools/pubsubTestHelper.mjs'
 //事件序列之保證與否(依MQTT與broker行為):
 //1. server端事件(server-listen, client-in, subscribe, publish, client-out)與client端之connect, subscribe結果, close, 皆由因果順序決定, 逐位斷言
 //2. client端之publish結果(PUBCOMP)與receive(收到自己訂閱之訊息, 由broker之PUBREL觸發)為同一連線上兩條獨立之QoS 2流程, MQTT不規範其先後, 故兩者以集合斷言(固定以publish, receive排列)
+//3. server-listen事件只取port: 實際監聽位址隨主機之網路設定(IPv4或IPv6)而異, 由api-opt之T-HOST案另驗
 describe('pubsub', function() {
 
     //test, 回傳依序排列之事件序列; 以事件同步, 不以延時偵測
@@ -31,7 +32,7 @@ describe('pubsub', function() {
         })
         wps.on('server-listen', (msg) => {
             // console.log('server-listen', msg)
-            msServer.push({ 'server-listen': msg })
+            msServer.push({ 'server-listen': { port: msg.port } }) //只取port(見檔頭說明3)
         })
         wps.on('client-in', (clientId) => {
             // console.log('client-in', clientId)

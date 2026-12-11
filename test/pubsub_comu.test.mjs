@@ -12,8 +12,9 @@ import { injectPersistenceDelay, waitEvent } from './tools/pubsubTestHelper.mjs'
 //
 //事件序列之保證與否:
 //1. A與B各自之事件(connect, procFun之input與output, reqServiceFunc之input與output, close)由因果順序決定, 逐位斷言
-//2. server端之subscribe事件: A之訂閱先於B(由測試以事件閘門保證); B之兩筆訂閱(自身服務, 調用A之服務)由同一連線之兩個SUBSCRIBE封包各自經持久化寫入後才發出事件, MQTT與broker不規範其先後,
-//   故server端subscribe事件依(clientId, topic)排序後斷言
+//2. server端之subscribe事件: A之訂閱先於B(由測試以事件閘門保證); B之兩筆訂閱(自身服務, 自己之收件topic)由同一連線之兩個SUBSCRIBE封包各自經持久化寫入後才發出事件, MQTT與broker不規範其先後,
+//   故server端subscribe事件依(clientId, topic)排序後斷言; 呼叫端不訂閱請求topic, 只訂閱自己之收件topic(R-COMU-08)
+//3. server-listen事件只取port: 實際監聽位址隨主機之網路設定(IPv4或IPv6)而異, 由api-opt之T-HOST案另驗
 describe('pubsub_comu', function() {
 
     //test, 回傳依序排列之事件序列; 以事件同步, 不以延時偵測
@@ -30,7 +31,7 @@ describe('pubsub_comu', function() {
         })
         wps.on('server-listen', (msg) => {
             // console.log('server-listen', msg)
-            msServer.push({ 'server-listen': msg })
+            msServer.push({ 'server-listen': { port: msg.port } }) //只取port(見檔頭說明3)
         })
         wps.on('client-in', (clientId) => {
             // console.log('client-in', clientId)
@@ -237,7 +238,7 @@ describe('pubsub_comu', function() {
         }
     }
 
-    let ms = [{ 'server-listen': { 'port': 8081 } }, { 'subscribe': 'id-for-client-A', 'subscriptions': '[{"topic":"service-for-A:calc-A","qos":2}]' }, { 'subscribe': 'id-for-client-B', 'subscriptions': '[{"topic":"service-for-A:calc-A","qos":2}]' }, { 'subscribe': 'id-for-client-B', 'subscriptions': '[{"topic":"service-for-B:calc-B","qos":2}]' }, { 'clientId': 'connect' }, { 'clientId': 'service calc-A input', 'msg': { 'p1': 1, 'p2': 2.5 } }, { 'clientId': 'service calc-A output', 'msg': '1+2.5=3.5' }, { 'clientId': 'close' }, { 'clientId': 'reqServiceFunc [service-for-A][calc-A] input', 'msg': { 'p1': 1, 'p2': 2.5 } }, { 'clientId': 'connect' }, { 'clientId': 'reqServiceFunc [service-for-A][calc-A] output', 'msg': '1+2.5=3.5' }, { 'clientId': 'reqServiceFunc [service-for-B][calc-B] input', 'msg': { 'p1': 1, 'p2': 2.5 } }, { 'clientId': 'service calc-B input', 'msg': { 'p1': 1, 'p2': 2.5 } }, { 'clientId': 'service calc-B output', 'msg': '1/2.5=0.4' }, { 'clientId': 'reqServiceFunc [service-for-B][calc-B] output', 'msg': '1/2.5=0.4' }, { 'clientId': 'close' }]
+    let ms = [{ 'server-listen': { 'port': 8081 } }, { 'subscribe': 'id-for-client-A', 'subscriptions': '[{"topic":"service-for-A:calc-A","qos":2}]' }, { 'subscribe': 'id-for-client-B', 'subscriptions': '[{"topic":"service-for-B:calc-B","qos":2}]' }, { 'subscribe': 'id-for-client-B', 'subscriptions': '[{"topic":"wpubsub/res/id-for-client-B","qos":2}]' }, { 'clientId': 'connect' }, { 'clientId': 'service calc-A input', 'msg': { 'p1': 1, 'p2': 2.5 } }, { 'clientId': 'service calc-A output', 'msg': '1+2.5=3.5' }, { 'clientId': 'close' }, { 'clientId': 'reqServiceFunc [service-for-A][calc-A] input', 'msg': { 'p1': 1, 'p2': 2.5 } }, { 'clientId': 'connect' }, { 'clientId': 'reqServiceFunc [service-for-A][calc-A] output', 'msg': '1+2.5=3.5' }, { 'clientId': 'reqServiceFunc [service-for-B][calc-B] input', 'msg': { 'p1': 1, 'p2': 2.5 } }, { 'clientId': 'service calc-B input', 'msg': { 'p1': 1, 'p2': 2.5 } }, { 'clientId': 'service calc-B output', 'msg': '1/2.5=0.4' }, { 'clientId': 'reqServiceFunc [service-for-B][calc-B] output', 'msg': '1/2.5=0.4' }, { 'clientId': 'close' }]
 
     it(`should return '${JSON.stringify(ms)}' when run test'`, async function() {
         let r = await test()

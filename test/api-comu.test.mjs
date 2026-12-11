@@ -98,12 +98,14 @@ describe('api-comu', function() {
         cleanDir(dir)
     })
 
-    //holdPubcompUntilResponse, 扣住req之PUBCOMP直到topic之回應(mode=output)已送達req且WPubsubClientComu已處理該回應; 回傳等待回應送達之promise
+    //holdPubcompUntilResponse, 扣住req之PUBCOMP直到topic所指func之回應(mode=output)已送達req且WPubsubClientComu已處理該回應; 回傳等待回應送達之promise
+    //回應以func辨識而不以topic辨識: 回應發至呼叫端之收件topic(R-COMU-08), 不在請求topic上
     //WPubsubClientComu收到message後以setTimeout(1ms)脫勾才處理(procOutput), 故閘門於回應送達後再排一個同為1ms之計時器作屏障:
     //Node對同時長之計時器依建立順序觸發, 屏障觸發時procOutput必已執行(修前於此時找不到等待者而丟棄回應), 此為順序保證而非等待時間長短
     let holdPubcompUntilResponse = (topic) => {
+        let func = topic.slice(topic.indexOf(':') + 1)
         let pmResp = waitEvent(req, 'message', {
-            pred: (m) => m.topic === topic && m.message && m.message.mode === 'output',
+            pred: (m) => m.message && m.message.mode === 'output' && m.message.func === func,
             desc: `回應未送達req(topic=${topic})`,
         })
         pmResp.catch(() => {}) //逾時之拒絕由閘門(await處)承接, 避免先成為未處理之拒絕

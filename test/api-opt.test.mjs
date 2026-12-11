@@ -470,22 +470,85 @@ describe('api-opt', function() {
         }
     })
 
-    it('R-OPT-02c: opt.debug為true時, 改用預設之鍵(client之clientId、timeReconnect)輸出固定詞彙之警告且不含傳入之值', async function() {
+    it('R-OPT-02c: opt.debug為true時, 改用預設之鍵(client之timeReconnect)輸出固定詞彙之警告且不含傳入之值', async function() {
+        //clientId自主控裁示R5a起改為嚴格讀取(給了而無效即拒絕建構, 見T-OPT-CID-01), 不再走改用預設之警告
         getOptReader.resetWarned()
         let msgs = []
         let spyC = spyConnect(await getFreePort())
         let wpc = null
         try {
-            wpc = new WPubsubClient({ url: 'mqtt://127.0.0.1', port: 12345, clientId: 123, timeReconnect: 'abc', debug: true, funLog: (m) => msgs.push(m) })
+            wpc = new WPubsubClient({ url: 'mqtt://127.0.0.1', port: 12345, timeReconnect: 'abc', debug: true, funLog: (m) => msgs.push(m) })
             await Promise.race([wpc.clear(), sleepGuard(3000)])
         }
         finally {
             spyC.restore()
         }
         assert.strict.deepStrictEqual(msgs, [
-            '[w-pubsub WPubsubClient] invalid opt.clientId: must be a non-empty string, using default a random id',
             '[w-pubsub WPubsubClient] invalid opt.timeReconnect: must be an integer from 1 to 2147483647, using default 2000',
         ])
+    })
+
+    it('T-OPT-CID-01: client之opt.clientId給了而無效(非字串、空字串、含+、#、/、讀取拋錯)即拒絕建構且不連線; WPubsubClientComu同規則', async function() {
+        let m = 'invalid opt.clientId: must be a non-empty string without +, # or /'
+        let cases = [
+            ['空字串', ''],
+            ['數字', 123],
+            ['0', 0],
+            ['true', true],
+            ['物件', {}],
+            ['陣列', ['a']],
+            ['包裝物件', new String('a')], // eslint-disable-line no-new-wrappers
+            ['已撤銷之Proxy', revokedProxy({})],
+            ['含+', 'a+b'],
+            ['含#', 'a#b'],
+            ['含/', 'a/b'],
+            ['只有/', '/'],
+            ['收件命名空間', 'wpubsub/res/x'],
+        ]
+        for (let [label, clientId] of cases) {
+            await expectClientRejected(() => new WPubsubClient({ url: 'mqtt://127.0.0.1', port, token: 'tk', clientId }), m, `clientId=${label}`)
+        }
+        let optGetter = {
+            url: 'mqtt://127.0.0.1',
+            port,
+            token: 'tk',
+            get clientId() {
+                throw new Error('boom')
+            },
+        }
+        await expectClientRejected(() => new WPubsubClient(optGetter), m, 'clientId存取器拋錯')
+        await expectClientRejected(() => new WPubsubClientComu('svc-cid', ['f'], { url: 'mqtt://127.0.0.1', port, token: 'tk', clientId: 'a/b' }), m, 'WPubsubClientComu提供者 clientId=a/b')
+        await expectClientRejected(() => new WPubsubClientComu('', [], { url: 'mqtt://127.0.0.1', port, token: 'tk', clientId: '' }), m, 'WPubsubClientComu僅調用 clientId=空字串')
+    })
+
+    it('T-OPT-CID-02: client之opt.clientId未給、undefined、null時自動產生(cl-開頭), 有效者原樣使用', async function() {
+        let cases = [
+            ['未給', {}, null],
+            ['undefined', { clientId: undefined }, null],
+            ['null', { clientId: null }, null],
+            ['有效(含:與-)', { clientId: 'opt-cid:ok-1' }, 'opt-cid:ok-1'],
+        ]
+        for (let [label, extra, expect] of cases) {
+            let spyC = spyMethod(mqtt.MqttClient.prototype, 'connect', (self) => self.options.clientId)
+            let spyN = spyConnect(await getFreePort())
+            let wpc = null
+            try {
+                wpc = new WPubsubClient({ url: 'mqtt://127.0.0.1', port, token: 'tk', timeReconnect: 300, ...extra })
+                wpc.on('error', () => {})
+                await Promise.race([wpc.clear(), sleepGuard(3000)])
+            }
+            finally {
+                spyC.restore()
+                spyN.restore()
+            }
+            assert.ok(spyC.calls.length >= 1, `clientId=${label}: 須發起連線`)
+            if (expect === null) {
+                assert.ok(/^cl-./.test(spyC.calls[0]), `clientId=${label}: 須自動產生cl-開頭之id`)
+            }
+            else {
+                assert.strict.equal(spyC.calls[0], expect, `clientId=${label}: 須原樣使用`)
+            }
+        }
     })
 
     //無效port(兩建構子共用): 原改用預設8080(70000原使建構拋ERR_SOCKET_BAD_PORT), 現拒絕建構
@@ -519,6 +582,104 @@ describe('api-opt', function() {
             await expectClientRejected(() => new WPubsubClient({ url: 'mqtt://127.0.0.1', port: p, token: 'tk', clientId: 'opt-bad-port' }), mPort, `port=${label}`)
         }
         await expectClientRejected(() => new WPubsubClientComu('svc-opt', ['f'], { port: 70000, token: 'tk' }), mPort, 'WPubsubClientComu port=70000')
+    })
+
+    //startServerSpy, 建構server並記錄其net.Server實例(照常監聽), 等server-listen或server-error, 回傳{ wps, server, listen, error }
+    let startServerSpy = async(opt) => {
+        let spy = spyMethod(net.Server.prototype, 'listen', (self) => self)
+        let wps = null
+        try {
+            wps = new WPubsubServer(opt)
+        }
+        finally {
+            spy.restore()
+        }
+        let r = await new Promise((resolve, reject) => {
+            let t = setTimeout(() => reject(new Error('server未發出server-listen亦未發出server-error')), 15000)
+            wps.once('server-listen', (m) => {
+                clearTimeout(t)
+                resolve({ listen: m, error: null })
+            })
+            wps.once('server-error', (err) => {
+                clearTimeout(t)
+                resolve({ listen: null, error: err })
+            })
+        })
+        return { wps, server: spy.calls[0], ...r }
+    }
+
+    it('T-HOST-01: server未給opt.host(含undefined、null)時監聽全部介面(維持), server-listen事件另帶實際之監聽位址', async function() {
+        let cases = [
+            ['未給', {}],
+            ['undefined', { host: undefined }],
+            ['null', { host: null }],
+        ]
+        for (let [label, o] of cases) {
+            let s = await startServerSpy({ port, storage: newStorage(), ...o })
+            let addr = null
+            try {
+                addr = s.server.address()
+            }
+            finally {
+                await s.wps.clear()
+            }
+            assert.ok(s.listen !== null, `host=${label}: 須發出server-listen, 實得server-error: ${s.error && s.error.code}`)
+            assert.ok(addr.address === '::' || addr.address === '0.0.0.0', `host=${label}: 須監聽全部介面, 實得${addr.address}`)
+            assert.strict.deepStrictEqual(s.listen, { port, address: addr }, `host=${label}: server-listen事件須帶port與實際監聽位址`)
+        }
+    })
+
+    it('T-HOST-02: server之opt.host給了有效位址即只在該位址監聽, server-listen事件帶該位址', async function() {
+        let s = await startServerSpy({ port, host: '127.0.0.1', storage: newStorage() })
+        let addr = null
+        let c = null
+        try {
+            addr = s.server.address()
+            c = await startClientConnected({ url: 'mqtt://127.0.0.1', port, clientId: 'opt-host-02', timeReconnect: 300 })
+        }
+        finally {
+            if (c) {
+                await c.wpc.clear()
+            }
+            await s.wps.clear()
+        }
+        assert.strict.equal(addr.address, '127.0.0.1', 'opt.host須為實際監聽位址')
+        assert.strict.deepStrictEqual(s.listen, { port, address: addr }, 'server-listen事件須帶port與實際監聽位址')
+    })
+
+    it('T-HOST-03: server之opt.host給了而非非空字串(含讀取拋錯)即拒絕建構, 不開資料庫、不監聽', async function() {
+        let m = 'invalid opt.host: must be a non-empty string'
+        let cases = [
+            ['空字串', ''],
+            ['數字', 127],
+            ['true', true],
+            ['物件', {}],
+            ['陣列', ['127.0.0.1']],
+            ['包裝物件', new String('127.0.0.1')], // eslint-disable-line no-new-wrappers
+        ]
+        for (let [label, h] of cases) {
+            let storage = newStorage()
+            await expectServerRejected({ port, host: h, storage }, m, `host=${label}`)
+            assert.ok(!fs.existsSync(storage), `host=${label}: 拋錯前不得建立storage`)
+        }
+        let optGetter = {
+            port,
+            storage: newStorage(),
+            get host() {
+                throw new Error('boom')
+            },
+        }
+        await expectServerRejected(optGetter, m, 'host存取器拋錯')
+    })
+
+    it('T-HOST-04: server之opt.host為本機不存在之位址時, 以server-error通知(不發server-listen), clear()正常返回', async function() {
+        //192.0.2.1為文件用位址(RFC 5737), 不屬本機任何介面; 只綁定、不送出封包
+        let s = await startServerSpy({ port, host: '192.0.2.1', storage: newStorage() })
+        await Promise.race([s.wps.clear(), sleepGuard(10000).then(() => {
+            throw new Error('clear()未返回')
+        })])
+        assert.ok(s.listen === null, 'opt.host不存在時不得發出server-listen')
+        assert.ok(s.error instanceof Error && typeof s.error.code === 'string', 'opt.host不存在時須以server-error通知監聽失敗')
     })
 
     it('R-OPT-05a: client之opt.url只收本套件支援之協定(其餘mqtt會靜默改用明文mqtt)', async function() {
@@ -725,6 +886,18 @@ describe('api-opt', function() {
         }
     })
 
+    it('T-COMU-SVC-01a: WPubsubClientComu之serviceName以wpubsub/開頭即拒絕建構(提供者與僅調用者同規則), 不連線', async function() {
+        let m = 'invalid serviceName: must be a string not starting with wpubsub/'
+        let cases = [
+            ['提供者 wpubsub/x', 'wpubsub/x', ['f']],
+            ['提供者 wpubsub/res/v', 'wpubsub/res/v', ['f']],
+            ['僅調用 wpubsub/', 'wpubsub/', []],
+        ]
+        for (let [label, name, funcs] of cases) {
+            await expectClientRejected(() => new WPubsubClientComu(name, funcs, { url: 'mqtt://127.0.0.1', port, token: 'tk', clientId: 'opt-svc01' }), m, label)
+        }
+    })
+
     it('R-COMU-02: funcs為空(或無效)時不呼叫subscribe, 不印出雜訊, 仍可調用他人服務', async function() {
         let srv = await startServer({ port, storage: newStorage(), tokens: ['tk'] })
         let svc = null
@@ -840,7 +1013,7 @@ describe('api-opt', function() {
             clients.push(pub.wpc)
             await pub.wpc.publish('svc-log:calc', { func: 'calc', id: 'x1', mode: 'bogus' }, 1)
             await log.waitText('invalid mode')
-            //服務端之procInput與procOutput各記錄一次; 每則訊息恰為invalid mode, 不得附帶或改寫線上之值
+            //服務端之procInput記錄(請求topic上之訊息只交procInput, 收件topic上者才交procOutput); 每則訊息恰為invalid mode, 不得附帶或改寫線上之值
             let modeTexts = log.texts.filter((s) => s.includes('invalid mode'))
             //captureLog以util.inspect記錄錯誤, 開頭為'[Error: <訊息>]'或'Error: <訊息>\n'
             assert.ok(modeTexts.every((s) => /^\[?Error: invalid mode(\]|\n)/.test(s)), `訊息須恰為invalid mode: ${modeTexts.join(' | ')}`)

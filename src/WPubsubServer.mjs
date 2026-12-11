@@ -47,13 +47,15 @@ function copyTokens(tokens) {
  * 有'error'監聽者時, 拋出值以{ fun: 'listener', name, msg, args }交給它; 否則只以console.error輸出安全摘要{ errType, errCode }(不含訊息).
  *
  * opt須為一般物件(原型為Object.prototype或null), 只讀其自有屬性.
- * 各鍵(監聽埠opt.port、寫入目標opt.storage、安全相關opt.tokens)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於開啟資料庫與監聽.
+ * 各鍵(監聽埠opt.port、監聽位址opt.host、寫入目標opt.storage、安全相關opt.tokens)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於開啟資料庫與監聽.
+ * 'server-listen'事件之內容為{ port, address }, address為實際之監聽位址(net.Server之address(): { address, family, port }).
  *
  * @param {Object} [opt={}] - 設定參數物件
  * @param {Number|String} [opt.port=8080] - 要監聽的 TCP 連接埠, 整數1~65535(可為數字字串), 給了而無效即拒絕建構
+ * @param {String} [opt.host] - 監聽位址(如'127.0.0.1'只接受本機連線), 非空字串, 給了而無效即拒絕建構; 未給(undefined、null)則監聽全部介面; 位址不存在於本機時以'server-error'事件通知
  * @param {String} [opt.storage='./_db'] - 持久化資料儲存目錄 (LevelDB 路徑), 非空字串, 給了而無效即拒絕建構
  * @param {Array} [opt.tokens=[]] - 可接受的連線 token 列表(非空字串之陣列)；未給或空陣列則允許所有連線；給了而非非空字串之陣列(如字串、['']、[undefined])即拒絕建構；白名單與是否驗證於建構時定案, 其後改寫該陣列不影響
- * @throws {Error} opt本身非一般物件、opt.port、opt.storage或opt.tokens給了而無效
+ * @throws {Error} opt本身非一般物件、opt.port、opt.host、opt.storage或opt.tokens給了而無效
  * @returns {Object} - Aedes broker 實例物件
  * @example
  *
@@ -114,7 +116,7 @@ function copyTokens(tokens) {
  *         console.log(err)
  *     })
  * // => ms [
- * //   { 'server-listen': { port: 8080 } },
+ * //   { 'server-listen': { port: 8080, address: { address: '::', family: 'IPv6', port: 8080 } } },
  * //   { 'client-in': 'id-for-client' },
  * //   {
  * //     subscribe: 'id-for-client',
@@ -136,6 +138,9 @@ function WPubsubServer(opt = {}) {
 
     //port, 監聽埠, 給了而無效即拒絕建構(改用預設會使服務開在另一埠)
     let port = rd.strictInt('port', 8080, { use: 'port' }, 'an integer from 1 to 65535')
+
+    //host, 監聽位址, 給了而非非空字串即拒絕建構(改用預設會使服務開在全部介面); 未給則監聽全部介面
+    let host = rd.strict('host', '', isestr, 'a non-empty string')
 
     //storage, 寫入目標, 給了而非非空字串即拒絕建構(改用預設會使持久化資料靜默寫往他處)
     let storage = rd.strict('storage', './_db', isestr, 'a non-empty string') //LevelDB路徑
@@ -361,11 +366,17 @@ function WPubsubServer(opt = {}) {
         emit('server-error', err) // 也可以轉發出去
     })
 
-    //listen
-    server.listen(port, () => {
+    //listen, 有給host者只在該位址監聽; server-listen另帶實際之監聽位址
+    let onListen = () => {
         // console.log(`Server started and listening on port ${port}`)
-        emit('server-listen', { port })
-    })
+        emit('server-listen', { port, address: server.address() })
+    }
+    if (host) {
+        server.listen(port, host, onListen)
+    }
+    else {
+        server.listen(port, onListen)
+    }
 
     //closeBroker
     let closeBroker = () => {

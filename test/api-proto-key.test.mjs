@@ -133,18 +133,26 @@ describe('api-proto-key', function() {
         await waitEvent(svc, 'connect')
         await waitServerSubscribed(srv, `pk-svc${tag}`, topic)
 
-        //原始client: 直接對服務主題發布id為key之訊息(wire上之id由對方決定), 並訂閱同主題觀察服務端回應
+        //服務端先調用自己一次, 使其訂閱自己之收件topic(R-COMU-08), 其後發至該收件topic之output才會交其procOutput
+        let svcInbox = `wpubsub/res/pk-svc${tag}`
+        let r0 = await svc.reqServiceFunc(`svc-pk${tag}`, 'calc', { p1: 0, p2: 0 })
+        assert.strict.deepStrictEqual(r0, '0+0=0')
+
+        //原始client: 直接發布id為key之訊息(wire上之id由對方決定), 並訂閱自己之收件topic觀察服務端回應
+        let rawInbox = `wpubsub/res/pk-raw${tag}`
         let raw = await newClient(`pk-raw${tag}`)
-        await raw.wpc.subscribe(topic, 1)
+        await raw.wpc.subscribe(rawInbox, 1)
         let isResp = (m, key) => {
-            //服務端對key之回應: mode為output, id為key, 內容為calc之結果(自己發布之output內容為'x', 以此區分)
-            return m.message.mode === 'output' && m.message.id === key && m.message.output.msg === '1+2=3'
+            //服務端對key之回應: 發至raw之收件topic, mode為output, id為key, 內容為calc之結果
+            return m.topic === rawInbox && m.message.mode === 'output' && m.message.id === key && m.message.output.msg === '1+2=3'
         }
         for (let key of keys) {
-            //output訊息: 無對應之等待者, 不得誤判為有等待者
+            //output訊息(發至服務端之收件topic): 無對應之等待者, 其procOutput不得誤判為有等待者
+            await raw.wpc.publish(svcInbox, { func: 'calc', id: key, mode: 'output', output: { state: 'success', msg: 'x' } }, 1)
+            //output訊息(發至請求topic): 其procInput不得誤判
             await raw.wpc.publish(topic, { func: 'calc', id: key, mode: 'output', output: { state: 'success', msg: 'x' } }, 1)
-            //input訊息: 服務端須照常處理並以相同id回應output
-            await raw.wpc.publish(topic, { func: 'calc', id: key, mode: 'input', input: { p1: 1, p2: 2 } }, 1)
+            //input訊息: 服務端須照常處理並以相同id回應output至replyTo
+            await raw.wpc.publish(topic, { func: 'calc', id: key, mode: 'input', input: { p1: 1, p2: 2 }, replyTo: rawInbox }, 1)
             //等服務端對該key之回應送達(事件同步, 逾時僅防懸置)
             await raw.inbox.waitMatch((m) => isResp(m, key))
         }
@@ -152,7 +160,7 @@ describe('api-proto-key', function() {
         //raw收到之服務端回應: 每個key恰1筆
         let msgs = raw.inbox.msgs.slice()
         let outs = msgs.filter((m) => {
-            return m.message.mode === 'output' && m.message.output.msg === '1+2=3'
+            return m.topic === rawInbox && m.message.mode === 'output' && m.message.output.msg === '1+2=3'
         })
         assert.strict.deepStrictEqual(outs.map((m) => m.message.id).sort(), keys.slice().sort())
 

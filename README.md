@@ -13,18 +13,18 @@ MQTT之發布訂閱伺服端、用戶端與服務調用套件
 
 ## 何時用 / 不適用
 - 適用:多個 Node.js 行程或主機以主題收發訊息,並自架 MQTT broker
-- 適用:需以 token 驗證連線、離線訊息補收之訊息傳遞(用戶端重啟後要補收,須固定 `clientId` 並用 QoS 1 或 2)
-- 適用:以發布訂閱做跨行程之服務調用(`WPubsubClientComu`)
+- 適用:需以 token 驗證連線、離線訊息補收之訊息傳遞(用戶端重啟後要補收,須固定 `clientId` 並用 QoS 1 或 2;未給 `clientId` 者為 clean session,不補收)
+- 適用:以發布訂閱做跨行程之服務調用(`WPubsubClientComu`;呼叫端只收自己之回應,收不到其他呼叫端之請求與回應)
 - 不適用:瀏覽器直接連線本伺服端(伺服端只開 TCP,無 WebSocket);瀏覽器與後端之通訊請改用 `w-converws` 或 `w-comor-mqtt`(兩者各有自己之伺服端)
 - 不適用:要求訊息依序送達
-- 不適用:呼叫端之間須彼此隔離資料(同一服務函數之請求與回應共用同一主題)
+- 不適用:需防持 token 者讀取資料:持 token 者仍可明確訂閱讀取任何主題,含收件 topic(`wpubsub/res/<clientId>`);需防持 token 者時須待授權
 
 ## API 一覽
 <!-- wpt:api:start files=WPubsubServer.mjs,WPubsubClient.mjs,WPubsubClientComu.mjs -->
 
 | 名稱 | 參數 | 說明 |
 | --- | --- | --- |
-| WPubsubServer | [opt], [opt.port], [opt.storage], [opt.tokens] | 建立一個支援 Token 驗證與 LevelDB 持久化儲存的 MQTT Server |
+| WPubsubServer | [opt], [opt.port], [opt.host], [opt.storage], [opt.tokens] | 建立一個支援 Token 驗證與 LevelDB 持久化儲存的 MQTT Server |
 | WPubsubClient | [opt], [opt.url], [opt.port], [opt.token], [opt.clientId], [opt.timeReconnect], [opt.debug], [opt.funLog] | 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能 |
 | WPubsubClientComu | serviceName, funcs, [opt], [opt.url], [opt.port], [opt.token], [opt.timeout], [opt.clientId], [opt.timeReconnect] | 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能 |
 
@@ -53,7 +53,7 @@ Options that decide authentication, where data is written, or where credentials 
 - **`WPubsubClient` / `WPubsubClientComu` `opt.token`** must be a string (`''` means no token). Before, other values meant no token.
 - **`opt` itself** must be a plain object (prototype `Object.prototype` or `null`; only own properties are read). Strings, arrays, class instances, objects that keep the settings on their prototype, `Map`, etc. are rejected (a class instance used to be read as usual by these constructors).
 - Error messages (they never contain the given values): `invalid opt: must be a readable object`, `invalid opt.port: must be an integer from 1 to 65535`, `invalid opt.tokens: must be an array of non-empty strings`, `invalid opt.tokens[i]: must be a non-empty string`, `invalid opt.tokens: must be a readable array`, `invalid opt.storage: must be a non-empty string`, `invalid opt.url: must be a non-empty string`, `invalid opt.url: must use one of the protocols mqtt, mqtts, tcp, ssl, tls, ws, wss`, `invalid opt.url: must not contain user info (use opt.token)`, `invalid opt.url: must be <protocol>://<host> without port, path, query or hash (use opt.port)`, `invalid opt.token: must be a string`.
-- Only the client options `clientId` and `timeReconnect` still use their default when invalid (including when reading them throws). `timeReconnect` is an integer from 1 to 2147483647 (a larger value used to make the reconnect timer fire every millisecond). Set `opt.debug: true` (optionally with `opt.funLog`) to be warned when a default replaces a given value (once per process for each option).
+- In these versions only the client options `clientId` and `timeReconnect` still used their default when invalid (including when reading them throws). In versions after 1.0.100 `clientId` is strict too (see "service call isolation and sessions" below), so only `timeReconnect` still falls back to its default. `timeReconnect` is an integer from 1 to 2147483647 (a larger value used to make the reconnect timer fire every millisecond). Set `opt.debug: true` (optionally with `opt.funLog`) to be warned when a default replaces a given value (once per process for each option).
 - Worker builds (`*.wk.umd.js`): the options are copied to the worker by structured cloning, so a class instance arrives as a plain object, and a function such as `funLog` cannot be passed (`DataCloneError`). An error thrown by the constructor inside the worker arrives as an `error` event, and later calls reject with the same message.
 - `WPubsubClientComu` with an empty `funcs` array no longer calls `subscribe([])`, which used to print `Invalid topic empty_topic_list`.
 
@@ -70,7 +70,7 @@ let okToken = (v) => !given(v) || typeof v === 'string'
 ```
 
 ### Breaking changes (service calls, versions after 1.0.89)
-`reqServiceFunc` now always settles. The wire shape `{ func, id, mode, input }` / `{ func, id, mode, output: { state, msg } }` is unchanged, so old and new peers can still talk to each other. Values are sent as JSON, as before: `undefined` and functions become `null` or are omitted, `NaN` becomes `null`, `Date` becomes an ISO string, `Map` becomes `{}`, and binary types are not preserved (`Buffer` becomes `{ type, data }`, `Uint8Array` an object with numeric keys).
+`reqServiceFunc` now always settles. The wire shape `{ func, id, mode, input }` / `{ func, id, mode, output: { state, msg } }` is unchanged, so old and new peers can still talk to each other (this no longer holds in versions after 1.0.100: requests carry `replyTo` and both ends must run the same version, see "service call isolation and sessions" below). Values are sent as JSON, as before: `undefined` and functions become `null` or are omitted, `NaN` becomes `null`, `Date` becomes an ISO string, `Map` becomes `{}`, and binary types are not preserved (`Buffer` becomes `{ type, data }`, `Uint8Array` an object with numeric keys).
 
 - **Errors become plain objects.** An `Error` at any depth (input, resolved value, rejected value) arrives as a plain object `{ name, message, code?, cause?, errors?, ... }` holding its own enumerable properties except `stack`. `stack` is never sent, a `toJSON` defined on an `Error` is not used, and the caller does not reconstruct an `Error` instance. Before, most `Error`s arrived as `{}` (only a `code` survived). Only real `Error` instances (including cross-realm ones and `DOMException`) are treated this way; a plain object or class instance that merely has string `name` / `message` properties is sent as ordinary JSON.
 - **Credentials are masked.** A rejected value as a whole, and every `Error` at any depth (also inside `input` and resolved values), is passed through `maskDiagErr` with the broker token: URL user info / passwords (for example `mongodb://u:pw123456@host/db`), password-like keys and the broker token become `***`. This includes a `DOMException` (for example an `AbortError`), which arrives as `{ name, message, code }`, and other errors whose `name` / `message` are getters on the class prototype. Exception (a limitation of `maskDiagErr`): if a custom `Error` class exposes `code`, `cause` or `errors` only through a getter on its prototype, and its `name`, `message` and own properties contain nothing to mask, those values are not checked (an `Error` inside `cause` / `errors` is still masked), so do not put credentials there. Other successful data and input are not masked. Masking is bounded: very large values are copied only up to an internal limit (for example a 100000-item array inside an `Error` keeps 5000 items), own accessor properties become `'[Getter/Setter]'`, and binary data in a rejected value becomes `'[Binary n bytes]'`.
@@ -95,6 +95,19 @@ Events of `WPubsubServer`, `WPubsubClient` and `WPubsubClientComu` are now dispa
   - if the listener had already answered with `pm.resolve` / `pm.reject` before throwing, the caller now receives that first answer (before, the thrown value replaced it);
   - the thrown value is also reported on the service side, as an `error` event or, without an `error` listener, as the safe summary (label `[wsemi w-pubsub WPubsubClientComu]`).
 - **Do not return `pm` (or another shared promise) from a listener**: its rejection would be reported as a listener failure.
+
+### Breaking changes (service call isolation and sessions, versions after 1.0.100)
+Callers of `WPubsubClientComu` no longer see each other's requests and responses, and clients without a `clientId` no longer leave sessions behind on the server.
+
+- **Providers and callers must run the same version.** The wire protocol changed and there is no compatibility layer. A provider subscribes only to the request topic `<serviceName>:<func>`. A caller no longer subscribes to the request topic; it subscribes only to its own inbox topic `wpubsub/res/<clientId>` (at its first call), and each request carries `replyTo` set to that inbox. The provider answers only to `replyTo`, after checking that it is exactly one level under `wpubsub/res/` (non-empty, without `+`, `#` or `/`). A request without a valid `replyTo` is neither executed nor answered; the provider only prints the fixed text `invalid replyTo` (the value is not printed). An old caller gets no answer from a new provider and a new caller gets no answer from an old provider: both time out.
+- **Trust boundary.** The isolation holds between clients that use this package's API. Any client holding a valid token can still explicitly subscribe to any topic, including other callers' inbox topics (for example with `#`). Protecting data from token holders needs an authorization mechanism, which this package does not provide yet.
+- **`serviceName` must not start with `wpubsub/`** (reserved for inbox topics). `new WPubsubClientComu('wpubsub/...', ...)` throws and `reqServiceFunc('wpubsub/...', ...)` rejects, both with `invalid serviceName: must be a string not starting with wpubsub/`. Names such as `wpubsub` (without a slash) or `WPUBSUB/x` are still allowed.
+- **`opt.clientId` is strict** (`WPubsubClient` and `WPubsubClientComu`). When given, it must be a non-empty string without `+`, `#` or `/`. Anything else (including `''`, a number, or a getter that throws) makes the constructor throw `invalid opt.clientId: must be a non-empty string without +, # or /` before connecting; before, an invalid value silently became a random id. Omitting it, `undefined` and `null` still generate a random id (`cl-...`). For `WPubsubClientComu` the reply topic is `wpubsub/res/<clientId>`, so a `clientId` longer than 65523 bytes (UTF-8) puts it over the 65535-byte topic limit: the client still connects and can provide services, but every `reqServiceFunc` rejects `invalid topic: must be a non-empty string without + or # of at most 65535 bytes` without subscribing or publishing.
+- **A client without `clientId` uses a clean session.** Messages published while it is briefly disconnected are not delivered after it reconnects, and the server no longer keeps its subscriptions and queued messages after it ends. Before, every client with a random id left a persistent session on the server that kept queuing messages after the client was gone. Give a fixed `clientId` to keep catching up after reconnects (unchanged).
+- **Pending calls reject `'connection lost'` after a reconnect without a session.** When the connection drops and the server does not keep the client's session on reconnect (always the case without `clientId`), the requests that were waiting before the drop reject with the fixed string `'connection lost'`, because their responses may have been lost while no session was kept (without this they would wait until the timeout, or forever with `timeout` `0`). The provider may already have executed such a request, so do not resend a non-idempotent request without checking. Requests made while offline are still sent after reconnecting, and with a fixed `clientId` whose session is kept, pending requests still receive their responses.
+- **Old storage is not cleaned.** Callers of older versions left persistent subscriptions to request topics in the server's `storage`, and the messages queued for them keep growing when such a caller never comes back. Clearing the server's `storage` when upgrading is recommended. Clients with a fixed `clientId` then lose their offline messages and must subscribe again (a `WPubsubClientComu` provider subscribes when it starts).
+- **`WPubsubServer` `opt.host`** (new, optional) limits listening to one address, for example `'127.0.0.1'` for local connections only. Omitting it (or `null`) listens on all interfaces as before. A given value that is not a non-empty string makes the constructor throw `invalid opt.host: must be a non-empty string` before opening the storage and listening; an address that does not exist on the machine emits `server-error`.
+- **The `server-listen` payload has an `address` field**, the value of `server.address()` (`{ address, family, port }`), next to `port`. Code that compares the whole payload with `{ port }` must be adjusted.
 
 ### Upgrade notes (server now runs on aedes 1.x)
 The server side was moved from aedes 0.51 to aedes 1.2 (0.x has unfixed security advisories, e.g. a single packet with `__proto__` or `constructor` as topic or clientId crashed the broker). The public API (`new WPubsubServer(opt)`, events, `clear()`, and the client classes) keeps its signatures; what you may need to adapt:
@@ -167,7 +180,7 @@ await test()
         console.log(err)
     })
 // => ms [
-//   { 'server-listen': { port: 8080 } },
+//   { 'server-listen': { port: 8080, address: { address: '::', family: 'IPv6', port: 8080 } } },
 //   { 'client-in': 'id-for-client' },
 //   {
 //     subscribe: 'id-for-client',
@@ -275,7 +288,7 @@ await test()
 ```
 
 ## 用法
-`import 'w-pubsub'` 之預設匯出為伺服端;用戶端請匯入 `w-pubsub/dist/w-pubsub-client.umd.js`,服務調用之 `WPubsubClientComu` 為 `w-pubsub/dist/w-pubsub-client-comu.umd.js`。伺服端監聽之埠未限定網路介面。
+`import 'w-pubsub'` 之預設匯出為伺服端;用戶端請匯入 `w-pubsub/dist/w-pubsub-client.umd.js`,服務調用之 `WPubsubClientComu` 為 `w-pubsub/dist/w-pubsub-client-comu.umd.js`。伺服端未給 `opt.host` 時監聽全部網路介面;只供本機連線時給 `host: '127.0.0.1'`。
 
 ```alias
 import fs from 'fs'

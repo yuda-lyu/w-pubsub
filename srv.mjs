@@ -56,7 +56,7 @@ await test()
         console.log(err)
     })
 // => ms [
-//   { 'server-listen': { port: 8080 } },
+//   { 'server-listen': { port: 8080, address: { address: '::', family: 'IPv6', port: 8080 } } },
 //   { 'client-in': 'id-for-client' },
 //   {
 //     subscribe: 'id-for-client',
