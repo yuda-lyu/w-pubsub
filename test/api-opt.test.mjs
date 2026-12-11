@@ -489,7 +489,7 @@ describe('api-opt', function() {
     })
 
     it('T-OPT-CID-01: client之opt.clientId給了而無效(非字串、空字串、含+、#、/、讀取拋錯)即拒絕建構且不連線; WPubsubClientComu同規則', async function() {
-        let m = 'invalid opt.clientId: must be a non-empty string without +, # or /'
+        let m = 'invalid opt.clientId: must be a non-empty string without +, # or / of at most 65523 bytes'
         let cases = [
             ['空字串', ''],
             ['數字', 123],
@@ -548,6 +548,46 @@ describe('api-opt', function() {
             else {
                 assert.strict.equal(spyC.calls[0], expect, `clientId=${label}: 須原樣使用`)
             }
+        }
+    })
+
+    it('T-OPT-CID-03: opt.clientId之UTF-8位元組數至多65523(收件topic wpubsub/res/<clientId>須至多65535): 恰65523者(含多位元組)照常連線, 65524起拒絕建構且不連線, 兩建構子同規則, 訊息不含值', async function() {
+        let m = 'invalid opt.clientId: must be a non-empty string without +, # or / of at most 65523 bytes'
+        let ok = [
+            ['單位元組65523', 'a'.repeat(65523)],
+            ['多位元組65523(字元數21841)', '中'.repeat(21841)],
+            ['混合65523(字元數65521)', 'a'.repeat(65520) + '中'],
+        ]
+        let over = [
+            ['單位元組65524', 'a'.repeat(65524)],
+            ['多位元組65524(字元數21842)', '中'.repeat(21841) + 'a'],
+            ['混合65524(字元數65522)', 'a'.repeat(65521) + '中'],
+        ]
+        for (let [label, clientId] of ok) {
+            assert.ok(Buffer.byteLength(clientId) === 65523, `前提: ${label}應恰65523位元組`)
+            let spyC = spyMethod(mqtt.MqttClient.prototype, 'connect', (self) => self.options.clientId)
+            let spyN = spyConnect(await getFreePort())
+            try {
+                for (let make of [
+                    () => new WPubsubClient({ url: 'mqtt://127.0.0.1', port, token: 'tk', timeReconnect: 300, clientId }),
+                    () => new WPubsubClientComu('svc-cid', [], { url: 'mqtt://127.0.0.1', port, token: 'tk', timeReconnect: 300, clientId }),
+                ]) {
+                    let wpc = make()
+                    wpc.on('error', () => {})
+                    await Promise.race([wpc.clear(), sleepGuard(3000)])
+                }
+            }
+            finally {
+                spyC.restore()
+                spyN.restore()
+            }
+            assert.ok(spyC.calls.length >= 2 && spyC.calls.every((c) => c === clientId), `${label}: 兩建構子皆須以原值發起連線`)
+        }
+        for (let [label, clientId] of over) {
+            assert.ok(Buffer.byteLength(clientId) === 65524, `前提: ${label}應恰65524位元組`)
+            await expectClientRejected(() => new WPubsubClient({ url: 'mqtt://127.0.0.1', port, token: 'tk', clientId }), m, `WPubsubClient ${label}`)
+            await expectClientRejected(() => new WPubsubClientComu('svc-cid', ['f'], { url: 'mqtt://127.0.0.1', port, token: 'tk', clientId }), m, `WPubsubClientComu提供者 ${label}`)
+            await expectClientRejected(() => new WPubsubClientComu('', [], { url: 'mqtt://127.0.0.1', port, token: 'tk', clientId }), m, `WPubsubClientComu僅調用 ${label}`)
         }
     })
 

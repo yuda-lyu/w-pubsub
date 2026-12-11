@@ -58,6 +58,7 @@ import evEmit from 'wsemi/src/evEmit.mjs'
 import genID from 'wsemi/src/genID.mjs'
 import genPm from 'wsemi/src/genPm.mjs'
 import chkTopicPub from './chkTopicPub.mjs'
+import chkByteLen from './chkByteLen.mjs'
 import chkClientId from './chkClientId.mjs'
 import clientInner from './clientInner.mjs'
 import genReportListenerError from './genReportListenerError.mjs'
@@ -89,6 +90,33 @@ function chkUrl(url) {
 }
 
 
+//snapTopic, subscribe與unsubscribe之topic引數(字串、字串陣列、或subscribe之{主題:{qos}}物件)取呼叫當下之淺副本:
+//主題清單(陣列之項、物件之鍵)固定, 等待上線期間呼叫端增刪不影響, 檢查之主題即送出之主題(各主題之{qos}物件仍為原參考)
+function snapTopic(topic) {
+    if (Array.isArray(topic)) {
+        return topic.slice()
+    }
+    if (topic !== null &amp;&amp; typeof topic === 'object') {
+        return { ...topic }
+    }
+    return topic
+}
+
+
+//errTopicLong, 任一主題(字串本身、陣列各項、物件各鍵)逾65535位元組即回固定訊息(陣列帶索引, 不含主題), 否則回空字串; 非字串者不屬本檢查(交由mqtt.js)
+//超長主題mqtt.js無法編碼, 其後果見chkByteLen
+function errTopicLong(topic) {
+    let isLong = (t) => typeof t === 'string' &amp;&amp; !chkByteLen(t)
+    let msg = (name) => `invalid ${name}: must be a string of at most 65535 bytes`
+    if (Array.isArray(topic)) {
+        let i = topic.findIndex(isLong)
+        return i &lt; 0 ? '' : msg(`topic[${i}]`)
+    }
+    let ts = topic !== null &amp;&amp; typeof topic === 'object' ? Object.keys(topic) : [topic]
+    return ts.some(isLong) ? msg('topic') : ''
+}
+
+
 /**
  * 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能
  *
@@ -97,6 +125,9 @@ function chkUrl(url) {
  *
  * `publish` 之 topic 須為非空字串、不含萬用字元 `+` 或 `#`、UTF-8 長度不超過 65535 位元組，無效即於等待上線前 reject 固定字串
  * `'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'`（mqtt.js 不檢查發布 topic，broker 拒收後會無限重送並使 `clear()` 永不返回）。
+ *
+ * `subscribe`、`unsubscribe` 之 topic（字串、字串陣列；`subscribe` 另可為 `{ 主題: { qos } }` 物件）任一主題之 UTF-8 長度超過 65535 位元組時，整批不送出，於等待上線前 reject 固定字串
+ * `'invalid topic: must be a string of at most 65535 bytes'`（陣列帶索引：`'invalid topic[1]: ...'`），不含主題本身。主題清單（陣列之項、物件之鍵）取呼叫當下之副本，其後增刪不影響送出之主題。
  *
  * 事件監聽器（`connect`、`reconnect`、`message`、`error`、`offline`、`close`、`end`）彼此隔離：一個監聽器同步拋錯或其回傳之 Promise 被 reject（如 async 監聽器），其餘監聽器照呼叫，
  * 收訊、重連與 `clear()` 照常。除 `error` 外之事件，拋出值原樣以 `error` 事件交給 `error` 監聽者；沒有 `error` 監聽者，或拋錯者即 `error` 監聽器時，只以 `console.error` 輸出安全摘要 `{ errType, errCode }`（不含訊息）。
@@ -111,7 +142,7 @@ function chkUrl(url) {
  * @param {String} [opt.url='mqtt://localhost'] - MQTT broker 連線 URL, 須恰為&lt;協定>://&lt;主機>(主機為名稱、IPv4或[IPv6]), 協定限 mqtt、mqtts、tcp、ssl、tls、ws、wss(瀏覽器端實際以WebSocket連線: mqtts、ssl、tls、wss加密, 其餘不加密), 不得帶帳密、埠、路徑、查詢或錨點; 給了而無效即拒絕建構
  * @param {Number|String} [opt.port=8080] - Broker 連線 port, 整數1~65535(可為數字字串), 給了而無效即拒絕建構
  * @param {String} [opt.token=''] - 連線時用來驗證的 Token, 字串(空字串代表不帶憑證), 給了而非字串即拒絕建構
- * @param {String} [opt.clientId] - 指定 Client ID(非空字串, 不得含 +、# 或 /), 給了而無效即拒絕建構; 未給(undefined、null)則自動產生(cl- 開頭)並以 clean session 連線
+ * @param {String} [opt.clientId] - 指定 Client ID(非空字串, 不得含 +、# 或 /, UTF-8 至多 65523 位元組), 給了而無效即拒絕建構; 未給(undefined、null)則自動產生(cl- 開頭)並以 clean session 連線
  * @param {Number|String} [opt.timeReconnect=2000] - 斷線後重新連線的間隔時間（毫秒）, 整數1~2147483647, 無效者改用預設 2000
  * @param {Boolean} [opt.debug=false] - 是否於一般之鍵改用預設時輸出警告
  * @param {Function} [opt.funLog] - 警告輸出函數, 僅opt.debug為true時有作用, 未給則用console.warn
@@ -231,9 +262,9 @@ function WPubsubClient(opt = {}) {
     //token, 憑證, 給了而非字串即拒絕建構(空字串為合法值, 代表不帶憑證)
     let token = rd.strict('token', '', isstr, 'a string')
 
-    //clientId, 身分, 給了而無效即拒絕建構(改用自動產生之id會使持久session與離線補收靜默失效); 須為非空字串且不含+、#、/(WPubsubClientComu之收件topic為wpubsub/res/&lt;clientId>)
+    //clientId, 身分, 給了而無效即拒絕建構(改用自動產生之id會使持久session與離線補收靜默失效); 須為非空字串且不含+、#、/、至多65523位元組(chkClientId)
     //未給(undefined、null)即自動產生, 並以clean session連線(bAutoId)
-    let clientIdGiven = rd.strict('clientId', '', chkClientId, 'a non-empty string without +, # or /')
+    let clientIdGiven = rd.strict('clientId', '', chkClientId, 'a non-empty string without +, # or / of at most 65523 bytes')
     let bAutoId = clientIdGiven === ''
     let clientId = bAutoId ? `cl-${genID()}` : clientIdGiven
 
@@ -322,6 +353,13 @@ function WPubsubClient(opt = {}) {
         //1, 至少送一次, 保證送到但可能重複送
         //2, 剛好送一次, 保證只送一次且不重複
 
+        //topic, 超長者先於等上線reject(mqtt.js無法編碼, 見errTopicLong)
+        let tp = snapTopic(topic)
+        let msgBad = errTopicLong(tp)
+        if (msgBad) {
+            return Promise.reject(msgBad)
+        }
+
         //pm
         let pm = genPm()
 
@@ -329,7 +367,7 @@ function WPubsubClient(opt = {}) {
         await waitOnline()
 
         //訂閱主題
-        client.subscribe(topic, { qos }, (err, granted) => {
+        client.subscribe(tp, { qos }, (err, granted) => {
             // granted => [
             //   { topic: 'generate/report', qos: 2 },
             //   { topic: 'news/update', qos: 1 }
@@ -348,6 +386,13 @@ function WPubsubClient(opt = {}) {
     //unsubscribe
     let unsubscribe = async(topic) => {
 
+        //topic, 超長者先於等上線reject(同subscribe)
+        let tp = snapTopic(topic)
+        let msgBad = errTopicLong(tp)
+        if (msgBad) {
+            return Promise.reject(msgBad)
+        }
+
         //pm
         let pm = genPm()
 
@@ -355,7 +400,7 @@ function WPubsubClient(opt = {}) {
         await waitOnline()
 
         //取消訂閱主題
-        client.unsubscribe(topic, (err) => {
+        client.unsubscribe(tp, (err) => {
             if (err) {
                 pm.reject(err)
             }
@@ -500,7 +545,7 @@ export default WPubsubClient
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Fri Dec 11 2026 13:27:38 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Sat Dec 12 2026 02:11:18 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>

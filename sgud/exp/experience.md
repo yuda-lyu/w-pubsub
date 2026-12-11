@@ -140,3 +140,13 @@
 - **查檔案行尾以 node 計 `\r\n` 數**:Git Bash 之 `grep -c $'\r$'` 對部分檔之結果不可靠(本輪誤判一次);以 node 讀檔計 `\r\n` 與 `\n` 數,或 `git ls-files --eol` 為準.本套件 README.md、src/WPubsubClient.mjs、src/WPubsubServer.mjs、srv.mjs 為 CRLF,其餘 src、test、sgud 為 LF.
 - **超過 65535 位元組之 topic 交給 mqtt.js 之 `subscribe` 會使行程結束,不是只 reject**:mqtt 5.17.0 之 `subscribe` 先把等待 SUBACK 之 Promise 登記於 `outgoing`,再 `_sendPacket`;封包無法編碼時後者同步拋 `TypeError`(呼叫端得此錯誤),但已登記之 Promise 不在其 `.catch` 範圍內,斷線時被以 `Connection closed` 拒絕而無人處理,行程以 exit 1 結束.故凡「組出之 topic」(含 `wpubsub/res/<clientId>`)皆須於交給 mqtt.js 前以 `chkTopicPub` 擋下(R-COMU-08).外審只說「會超過上限」,初評時以讀碼推論後果為「reject、不回覆」而判低,實跑探測才見行程結束——判嚴重度前先以最小探測實跑,不以讀碼推論.
 
+## 超長字串欄位與長度上限(2026-12-12 ps1082)
+
+- **超長字串欄位之症狀分兩段,只看呼叫結果會低估**:mqtt-packet 9.0.2 之 `writeString` 對超過 65535 之長度,於固定標頭與 messageId 已寫出後才拋錯——呼叫端看到的是一個原生 `TypeError`(像是「已妥善 reject」),但連線已停在半個封包,其後之呼叫與 `clear()` 懸置,斷線時(含 broker 之 keep-alive 逾時,約 90 秒,使用端什麼都不做也會到)內部 Promise 未處理而行程結束.探測腳本須在該呼叫之後再做一次一般操作、再關連線,並以子行程看離開碼.
+- **同一機制不限 topic**:本輪實測 `clientId`、`token`(CONNECT 之密碼欄)超長亦使行程結束;限長要逐欄查,不只查被回報之欄.
+- **限長放在入口後,下游之同一檢查成為不可達**:`clientId` 於建構限 65523 後,`reqServiceFunc` 之收件 topic 檢查與 `replyTo` 之 `chkTopicPub` 皆不可能成立,留著只會在機械變異時存活;一併移除並把判定收在 `chkByteLen` 一處.
+- **「行程不再崩潰」只能在子行程驗**(mocha 自行攔 `uncaughtException`):子行程不掛任何全域攔截,印一行 `RESULT <json>` 並以離開碼斷言;子行程只綁 127.0.0.1 之埠由 `listen(0)` 取.
+- **陣列與物件引數於「檢查後、等待上線、才送出」之間可被呼叫端改寫**:檢查與送出須取同一份呼叫當下之副本,否則檢查形同虛設;測試以「呼叫後立刻 push 超長項、之後才啟動 broker」驗.`subscribe` 與 `unsubscribe` 各自傳送,兩者都要驗(只驗 `subscribe` 時把 `unsubscribe` 改送原引數仍全綠).
+- **文件列公開函數接受之引數形式,須逐函數核對第三方碼或實測,不能由同類函數類推**:mqtt.js 之 `subscribe` 收 `{ 主題: { qos } }` 物件而 `unsubscribe` 不收——給物件時送出空清單,mqtt-packet 銷毀連線(該呼叫 reject `Connection closed`、隨後重連).
+- **淺副本只固定主題清單**:物件形式之 `{ qos }` 值仍為原參考,文件寫「取副本」須寫明固定的是哪一層.
+

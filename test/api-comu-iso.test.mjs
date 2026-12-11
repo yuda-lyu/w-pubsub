@@ -288,63 +288,43 @@ describe('api-comu-iso', function() {
         }
     })
 
-    it('T-COMU-INBOX-01: 收件topic超過65535位元組(clientId逾65523位元組)時reqServiceFunc即reject固定訊息, 不訂閱亦不發布、無未處理之拒絕, clear()正常返回; 恰65535位元組者照常往返', async function() {
-        //規格: 組出之topic(請求topic與收件topic)皆須為至多65535位元組, 否則先於任何副作用reject固定訊息(同R-COMU-07之invalid topic)
-        let M = 'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'
+    it('T-COMU-INBOX-01: clientId恰65523位元組(含多位元組)者收件topic恰65535位元組, 照常往返; 逾65523位元組者建構即拒絕, server端無其任何事件, 無未處理之拒絕', async function() {
+        //規格: clientId之UTF-8位元組數至多65523(收件topic wpubsub/res/<clientId>須至多65535), 超過者建構即拒絕(R-OPT-02), 訊息固定不含值
+        let M = 'invalid opt.clientId: must be a non-empty string without +, # or / of at most 65523 bytes'
         await newComu('svc-inbox01', ['f'], 'inbox01-S', echoProc)
 
-        //自行收集未處理之拒絕(mocha不因之判失敗); 修前: 收件topic無法編碼, mqtt.js內部之訂閱Promise於斷線時拒絕而無人處理, 行程結束
+        //自行收集未處理之拒絕(mocha不因之判失敗)
         let unhandled = []
         let onUnhandled = (reason) => {
             unhandled.push(String(reason))
         }
         process.on('unhandledRejection', onUnhandled)
         try {
-            //界線內: clientId 65523位元組, 收件topic恰65535位元組, 照常往返
-            let idOk = 'a'.repeat(65523)
-            assert.ok(Buffer.byteLength(inboxOf(idOk)) === 65535, '前提: 界線內之收件topic應恰65535位元組')
-            let ok = await newComu('inbox01-ok-svc', [], idOk)
-            let r = await guardPm(ok.reqServiceFunc('svc-inbox01', 'f', { k: 'ok' }), 15000, '界線內之調用')
-            assert.strict.deepStrictEqual(r, { echo: { k: 'ok' } }, '界線內之調用應照常返回')
-            assert.ok(subTopicsOf(idOk).includes(inboxOf(idOk)), '界線內者應已訂閱其收件topic')
+            //界線內: 單位元組與多位元組, 收件topic皆恰65535位元組, 照常往返
+            let ok = null
+            for (let [i, idOk] of ['a'.repeat(65523), '中'.repeat(21841)].entries()) {
+                assert.ok(Buffer.byteLength(inboxOf(idOk)) === 65535, `前提: 界線內第${i}案之收件topic應恰65535位元組`)
+                ok = await newComu(`inbox01-ok-svc${i}`, [], idOk)
+                let r = await guardPm(ok.reqServiceFunc('svc-inbox01', 'f', { k: i }), 15000, `界線內第${i}案之調用`)
+                assert.strict.deepStrictEqual(r, { echo: { k: i } }, `界線內第${i}案之調用應照常返回`)
+                assert.ok(subTopicsOf(idOk).includes(inboxOf(idOk)), `界線內第${i}案應已訂閱其收件topic`)
+            }
 
-            //超界: clientId 65524位元組(建構照常, 連線照常), 收件topic 65536位元組
+            //超界: clientId 65524位元組, 建構即拒絕
             let idBad = 'b'.repeat(65524)
-            let bad = await newComu('inbox01-bad-svc', [], idBad)
-            let subs = []
-            let pubs = []
-            let origSub = bad.subscribe
-            let origPub = bad.publish
-            bad.subscribe = (...args) => {
-                subs.push(args[0])
-                return origSub(...args)
-            }
-            bad.publish = (...args) => {
-                pubs.push(args[0])
-                return origPub(...args)
-            }
+            let err = null
             try {
-                //連續兩次: 每次皆同一固定訊息
-                for (let k of [1, 2]) {
-                    let e = await expectReject(bad.reqServiceFunc('svc-inbox01', 'f', { k }, { timeout: 3000 }), 10000, `超界者之第${k}次調用`)
-                    assert.ok(e === M, `超界者之第${k}次調用: 應reject「${M}」, 實得「${String(e)}」`)
-                }
+                track(new WPubsubClientComu('inbox01-bad-svc', [], { url, port, token, clientId: idBad, timeReconnect: 300 }))
             }
-            finally {
-                bad.subscribe = origSub
-                bad.publish = origPub
+            catch (e) {
+                err = e
             }
-            assert.ok(subs.length === 0, `超界者不得訂閱, 實得${subs.length}次`)
-            assert.ok(pubs.length === 0, `超界者不得發布, 實得${pubs.length}次`)
+            assert.ok(err !== null && err.message === M, `超界者建構應拋「${M}」, 實得「${err && err.message}」`)
 
-            //閘門: 界線內者再往返一次後, server端亦未見超界者之任何訂閱
+            //閘門: 界線內者再往返一次後, server端亦未見超界者之任何事件
             let r2 = await guardPm(ok.reqServiceFunc('svc-inbox01', 'f', { k: 'ok2' }), 15000, '界線內之第2次調用')
             assert.strict.deepStrictEqual(r2, { echo: { k: 'ok2' } })
-            assert.ok(subTopicsOf(idBad).length === 0, 'server端不得有超界者之訂閱')
-
-            //clear正常返回, 其後無未處理之拒絕
-            clients.splice(clients.indexOf(bad), 1)
-            await guardPm(bad.clear(), 5000, '超界者之clear')
+            assert.ok(!srv.events.some((ev) => ev.clientId === idBad), 'server端不得有超界者之任何事件')
             await new Promise((resolve) => setImmediate(resolve))
             await new Promise((resolve) => setImmediate(resolve))
             await settleWindow()

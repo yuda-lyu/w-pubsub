@@ -15,6 +15,7 @@ import maskDiagErr from 'wsemi/src/maskDiagErr.mjs'
 import getDiagSecrets from 'wsemi/src/getDiagSecrets.mjs'
 import WPubsubClient from './WPubsubClient.mjs'
 import chkTopicPub from './chkTopicPub.mjs'
+import chkByteLen from './chkByteLen.mjs'
 import chkClientId from './chkClientId.mjs'
 import clientInner from './clientInner.mjs'
 import genReportListenerError from './genReportListenerError.mjs'
@@ -62,13 +63,13 @@ let msgSvcReserved = 'invalid serviceName: must be a string not starting with wp
  * `debug`、`funLog`（本次呼叫之無效值警告，同建構之同名選項）。
  *
  * @param {String} serviceName - 服務名稱, 不得以 wpubsub/ 開頭(否則拒絕建構)
- * @param {Array} funcs - 函數名稱陣列, 空陣列代表僅調用不提供服務(不訂閱任何請求topic; 首次調用時才訂閱自己之收件topic)
+ * @param {Array} funcs - 函數名稱陣列, 空陣列代表僅調用不提供服務(不訂閱任何請求topic; 首次調用時才訂閱自己之收件topic); 請求topic `<serviceName>:<func>` 之 UTF-8 逾 65535 位元組者不訂閱(其餘照常), 以 console.log 記錄固定詞彙 `subscribe topic catch` 與固定訊息 `invalid topic: ...`(不含主題)
  * @param {Object} [opt={}] - 設定選項, 原樣交給WPubsubClient檢測與使用(檢測規則見其說明; opt.url、opt.port、opt.token、opt.clientId給了而無效或opt非一般物件即拒絕建構)
  * @param {String} [opt.url='mqtt://localhost'] - MQTT broker 連線 URL, <協定>://<主機>, 不得帶帳密、埠、路徑、查詢或錨點
  * @param {Number|String} [opt.port=8080] - Broker 連線 port
  * @param {String} [opt.token=''] - 連線時用來驗證的 Token(亦用於遮罩拒絕值內之憑證)
  * @param {Number|String} [opt.timeout=300000] - 服務調用之預設逾時毫秒數, 整數0~2147483647, 0代表不逾時, 無效者改用預設
- * @param {String} [opt.clientId] - 指定 Client ID(非空字串, 不得含 +、# 或 /), 收件topic為 wpubsub/res/<clientId>; 若未指定則自動產生(clean session, 見WPubsubClient)
+ * @param {String} [opt.clientId] - 指定 Client ID(非空字串, 不得含 +、# 或 /, UTF-8 至多 65523 位元組), 收件topic為 wpubsub/res/<clientId>; 若未指定則自動產生(clean session, 見WPubsubClient)
  * @param {Number|String} [opt.timeReconnect=2000] - 斷線後重新連線的間隔時間（毫秒）
  * @throws {Error} serviceName以wpubsub/開頭, 或opt之檢測不通過(見WPubsubClient)
  * @returns {Object} - 傳回一個具有 `subscribe`、`unsubscribe`、`publish`、`reqServiceFunc`、`clear` 方法的事件物件
@@ -320,7 +321,8 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
                 //     console.log(`subscribe topic[${topic}] then`, res)
                 // })
                 .catch((err) => {
-                    console.log(`subscribe topic[${topic}] catch`, err)
+                    //超長之topic不帶入記錄(固定訊息不含值), 其err即subscribe之固定訊息
+                    console.log(chkByteLen(topic) ? `subscribe topic[${topic}] catch` : `subscribe topic catch`, err)
                 })
             // console.log(`subscribe topic[${topic}] done`)
 
@@ -365,10 +367,10 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
             return
         }
 
-        //replyTo, 回應之目的: 須為收件命名空間之下之單一層(wpubsub/res/<clientId>, clientId非空且不含+、#、/)且為可發布之topic;
-        //無效即不執行服務亦不回覆, 拋固定詞彙由message處理端記錄(不回顯其值)
+        //replyTo, 回應之目的: 須為收件命名空間之下之單一層(wpubsub/res/<clientId>, clientId合chkClientId: 非空、不含+、#、/、至多65523位元組),
+        //故必為至多65535位元組之可發布topic; 無效即不執行服務亦不回覆, 拋固定詞彙由message處理端記錄(不回顯其值)
         let replyTo = get(message, 'replyTo', '')
-        if (!isstr(replyTo) || !replyTo.startsWith(prefixInbox) || !chkClientId(replyTo.slice(prefixInbox.length)) || !chkTopicPub(replyTo)) {
+        if (!isstr(replyTo) || !replyTo.startsWith(prefixInbox) || !chkClientId(replyTo.slice(prefixInbox.length))) {
             throw new Error(`invalid replyTo`)
         }
 
@@ -543,10 +545,6 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         }
         let topic = `${serviceName}:${func}`
         if (!chkTopicPub(topic)) {
-            return Promise.reject('invalid topic: must be a non-empty string without + or # of at most 65535 bytes')
-        }
-        //收件topic(wpubsub/res/<clientId>)亦為組出之topic, 同一規則: clientId過長使其超過65535位元組時, 訂閱之封包無法編碼而使連線中斷, 故先於任何副作用reject
-        if (!chkTopicPub(inboxTopic)) {
             return Promise.reject('invalid topic: must be a non-empty string without + or # of at most 65535 bytes')
         }
 
