@@ -832,7 +832,7 @@ describe('api-opt', function() {
 
     it('R-OPT-03a: client之opt.url、opt.token給了而無效即拒絕建構(連線目標與憑證, 不靜默改連localhost或不帶憑證)', async function() {
         let mUrl = 'invalid opt.url: must be a non-empty string'
-        let mTok = 'invalid opt.token: must be a string'
+        let mTok = 'invalid opt.token: must be a string of at most 65535 bytes' //R-OPT-02: 非字串與超過65535位元組(MQTT字串欄位長度上限)同一固定訊息, 上限之邊界見api-token-limit.test.mjs
         let urls = [
             ['空字串', ''],
             ['數字', 123],
@@ -884,6 +884,8 @@ describe('api-opt', function() {
             ['有效值', { url: 'mqtt://127.0.0.1', port: 12345 }, { port: 12345, host: '127.0.0.1' }],
             ['port為數字字串', { url: 'mqtt://127.0.0.1', port: '12345' }, { port: 12345, host: '127.0.0.1' }],
             ['token為空字串', { url: 'mqtt://127.0.0.1', port: 12345, token: '' }, { port: 12345, host: '127.0.0.1' }],
+            ['token為undefined(視同未給, 不拒絕)', { url: 'mqtt://127.0.0.1', port: 12345, token: undefined }, { port: 12345, host: '127.0.0.1' }],
+            ['token為null(視同未給, 不拒絕)', { url: 'mqtt://127.0.0.1', port: 12345, token: null }, { port: 12345, host: '127.0.0.1' }],
         ]
         for (let [label, opt, expect] of cases) {
             let spy = spyConnect(deadPort)

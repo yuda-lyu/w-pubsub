@@ -144,13 +144,27 @@
 <p><code>subscribe</code>、<code>unsubscribe</code>、<code>publish</code> 於尚未上線（含斷線重連期間）呼叫時會等待上線：已上線則立即執行，否則於 <code>connect</code> 事件發生當下繼續（事件驅動，無輪詢延遲）；
 最久等待 201 秒，仍未上線則 reject 固定字串 <code>'exceeded attemptNum'</code>。</p>
 <p><code>publish</code> 之 topic 須為非空字串、不含萬用字元 <code>+</code> 或 <code>#</code>、UTF-8 長度不超過 65535 位元組，無效即於等待上線前 reject 固定字串
-<code>'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'</code>（mqtt.js 不檢查發布 topic，broker 拒收後會無限重送並使 <code>clear()</code> 永不返回）。</p>
+<code>'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'</code>（mqtt.js 不檢查發布 topic，broker 拒收後會無限重送並使 <code>clear()</code> 永不返回）。
+<code>publish</code> 之第 3 引數 <code>qos</code> 須為 0、1 或 2（未給或 <code>undefined</code> 為 2；與 <code>subscribe</code> 之 <code>qos</code> 同一判定），其餘於等待上線前 reject 固定字串 <code>'invalid qos: must be one of 0, 1, 2'</code>，不送出、連線不中斷，訊息不含引數之值
+（mqtt.js 對 3、-1、1.5、<code>true</code>、<code>{}</code>、函數、字串 <code>'x'</code> 與 <code>'3'</code> 等以原生 TypeError reject；對 <code>null</code>、<code>''</code>、<code>NaN</code>、<code>false</code>、<code>0n</code> 以 QoS 0 送出，對 <code>'1'</code>、<code>'2'</code>、<code>[1]</code>、<code>[2]</code>、<code>new Number(1)</code>、<code>1n</code> 等以該 QoS 送出，皆靜默 resolve；<code>'0'</code>、<code>[0]</code>、<code>new Number(0)</code> 亦 resolve，但封包畸形而未送達，其後同一連線之下一封包會被 broker 誤讀而斷線）；檢查依序為 topic、<code>qos</code>，其後才處理 msg。</p>
 <p><code>subscribe</code>、<code>unsubscribe</code> 之 topic（字串、字串陣列；<code>subscribe</code> 另可為 <code>{ 主題: { qos } }</code> 物件）任一主題之 UTF-8 長度超過 65535 位元組時，整批不送出，於等待上線前 reject 固定字串
-<code>'invalid topic: must be a string of at most 65535 bytes'</code>（陣列帶索引：<code>'invalid topic[1]: ...'</code>），不含主題本身。主題清單（陣列之項、物件之鍵）取呼叫當下之副本，其後增刪不影響送出之主題。</p>
+<code>'invalid topic: must be a string of at most 65535 bytes'</code>（陣列帶索引：<code>'invalid topic[1]: ...'</code>），不含主題本身。主題清單（陣列之項、物件之鍵）與各主題之選項（物件之值）取呼叫當下之副本，其後增刪或改寫不影響送出之內容。</p>
+<p><code>subscribe</code> 之 topic 只收非空字串、非空字串之陣列，或 <code>{ 主題: { qos } }</code> 之一般物件（鍵為非空字串，值為一般物件且其 <code>qos</code> 為 0、1 或 2；其餘選項鍵不檢查，mqtt.js 之旗標鍵 <code>resubscribe</code> 不是主題）；
+第 2 引數 <code>qos</code> 須為 0、1 或 2（未給為 2；只用於字串與字串陣列形式，物件形式以各主題之 <code>qos</code> 為準而不檢查此引數）。mqtt.js 對其餘引數不報錯：多數產生無效之訂閱封包而使連線被銷毀並反覆重連，<code>qos</code> 為 3、-1、1.5、NaN 者則靜默以 QoS 0 訂閱，故於等待上線前即 reject 固定字串、整批不送出、連線不中斷，訊息不含引數之值：
+topic 非字串、陣列與一般物件者（數字、布林、bigint、symbol、函數、包裝字串、<code>Date</code>、<code>Map</code>、<code>Set</code>、類別實例、<code>null</code>、<code>undefined</code>）reject
+<code>'invalid topic: must be a string, an array of strings or a { topic: { qos } } object'</code>；空字串或物件之空鍵 reject <code>'invalid topic: must be a non-empty string'</code>；
+陣列之項非非空字串（含空洞）reject <code>'invalid topic[1]: must be a non-empty string'</code>（帶索引）；物件之值非一般物件（<code>null</code>、<code>undefined</code>、原始值、陣列、函數）或其 <code>qos</code> 非 0、1、2（含未給）reject
+<code>'invalid topic: must be an object whose values are objects with qos 0, 1 or 2'</code>；<code>qos</code> 引數無效 reject <code>'invalid qos: must be one of 0, 1, 2'</code>。檢查依序為型別與選項、超長、<code>qos</code> 引數；
+空陣列與無主題之物件（<code>{}</code>、僅有 <code>resubscribe</code>）維持由 mqtt.js 以 Error reject（不送出、連線不中斷；尚未上線時先等待上線，萬用字元位置不合之主題如 <code>a#b</code> 亦由 mqtt.js 判定）。</p>
+<p><code>unsubscribe</code> 之 topic 只收非空字串或非空字串之陣列（mqtt.js 之取消訂閱不收 <code>subscribe</code> 之 <code>{ 主題: { qos } }</code> 物件形式，給了會使連線被中斷）：
+非字串且非陣列者（物件、數字、布林、bigint、symbol、函數、包裝字串、類陣列物件、<code>Date</code>、<code>Map</code>、<code>null</code>、<code>undefined</code>）reject 固定字串
+<code>'invalid topic: must be a string or an array of strings'</code>；空字串 reject <code>'invalid topic: must be a non-empty string'</code>；
+陣列之項非非空字串（含空洞）reject <code>'invalid topic[1]: must be a non-empty string'</code>（帶索引）；皆於等待上線前 reject、不送出、連線不中斷，訊息不含引數之值。
+檢查先於上述之超長檢查；空陣列維持由 mqtt.js 以 Error reject（不送出、連線不中斷）。</p>
 <p>事件監聽器（<code>connect</code>、<code>reconnect</code>、<code>message</code>、<code>error</code>、<code>offline</code>、<code>close</code>、<code>end</code>）彼此隔離：一個監聽器同步拋錯或其回傳之 Promise 被 reject（如 async 監聽器），其餘監聽器照呼叫，
 收訊、重連與 <code>clear()</code> 照常。除 <code>error</code> 外之事件，拋出值原樣以 <code>error</code> 事件交給 <code>error</code> 監聽者；沒有 <code>error</code> 監聽者，或拋錯者即 <code>error</code> 監聽器時，只以 <code>console.error</code> 輸出安全摘要 <code>{ errType, errCode }</code>（不含訊息）。</p>
 <p>opt須為一般物件(原型為Object.prototype或null), 只讀其自有屬性; 一般之鍵給了而無效即改用預設(opt.debug為true時另輸出警告, 不含傳入之值).
-連線目標(opt.url, opt.port)、憑證(opt.token)與身分(opt.clientId)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於任何連線.</p>
+連線目標(opt.url, opt.port)、憑證(opt.token, 含超過65535位元組者)與身分(opt.clientId)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於任何連線.</p>
 <p>Session: 指定 <code>opt.clientId</code> 者以持久 session 連線（clean 為 false：斷線期間之 QoS 1/2 訊息於同 clientId 重連後補收，結束後 broker 保留其訂閱）；
 未指定者自動產生 clientId 並以 clean session 連線（重連時不續用舊 session：斷線期間發布之訊息不補收，結束後 broker 不保留其訂閱與排隊）。</p></li></ul></dd>
     
@@ -158,7 +172,7 @@
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="WPubsubClient.mjs.html">WPubsubClient.mjs</a>, <a href="WPubsubClient.mjs.html#line199">line 199</a>
+        <a href="WPubsubClient.mjs.html">WPubsubClient.mjs</a>, <a href="WPubsubClient.mjs.html#line289">line 289</a>
     </li></ul></dd>
     
 
@@ -418,7 +432,7 @@
                 </td>
             
 
-            <td class="description last"><p>連線時用來驗證的 Token, 字串(空字串代表不帶憑證), 給了而非字串即拒絕建構</p></td>
+            <td class="description last"><p>連線時用來驗證的 Token, 字串(空字串代表不帶憑證), UTF-8 至多 65535 位元組(MQTT 字串欄位長度上限), 給了而非字串或超長即拒絕建構(訊息固定, 不含 token)</p></td>
         </tr>
 
     
@@ -1069,7 +1083,7 @@ await wpcB.clear()</code></pre>
                 </td>
             
 
-            <td class="description last"><p>連線時用來驗證的 Token(亦用於遮罩拒絕值內之憑證)</p></td>
+            <td class="description last"><p>連線時用來驗證的 Token(亦用於遮罩拒絕值內之憑證), 字串, UTF-8 至多 65535 位元組, 給了而非字串或超長即拒絕建構</p></td>
         </tr>
 
     
@@ -1713,7 +1727,7 @@ broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clea
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Sat Dec 12 2026 02:11:18 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Sat Dec 12 2026 06:06:41 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>

@@ -2,6 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import util from 'util'
 import { fileURLToPath } from 'url'
+import mqtt from 'mqtt'
 import { Aedes } from 'aedes'
 import aedesPersistenceLevel from 'aedes-persistence-level'
 import WPubsubServer from '../../src/WPubsubServer.mjs'
@@ -455,10 +456,30 @@ async function startClientConnected(opt) {
 }
 
 
+//spyMqttConnect, 暫時攔截mqtt.js之連線啟動(MqttClient.connect, 任何協定皆經之), 只計數不改變行為; 回傳{ calls(讀取時之累計次數), restore }, restore須於finally呼叫
+function spyMqttConnect() {
+    let n = 0
+    let orig = mqtt.MqttClient.prototype.connect
+    mqtt.MqttClient.prototype.connect = function(...args) {
+        n++
+        return orig.apply(this, args)
+    }
+    return {
+        get calls() {
+            return n
+        },
+        restore: () => {
+            mqtt.MqttClient.prototype.connect = orig
+        }
+    }
+}
+
+
 export {
     guardPm,
     expectReject,
     captureLog,
+    spyMqttConnect,
     getTmpDir,
     cleanDir,
     injectPersistenceDelay,

@@ -89,7 +89,7 @@
 | server | `storage` | `rd.strict`,非空字串 | 拒絕建構 | 寫入目標(已套) |
 | server | `port` | `rd.strictInt` `use:'port'` | 拒絕建構 | 決定服務開在何處(主控 2026-12-04 裁示,K3 例外;已套) |
 | client | `url` | `rd.strict`＋`chkUrl`(R-OPT-04) | 拒絕建構 | 安全相關:憑證與訊息送往處;改預設會靜默改連 localhost(已套) |
-| client | `token` | `rd.strict`,字串(`''` 有效) | 拒絕建構 | 安全相關:憑證(已套) |
+| client | `token` | `rd.strict`,字串且 UTF-8 ≤ 65535 位元組(`''` 有效;`isstr`＋`chkByteLen`) | 拒絕建構(`invalid opt.token: must be a string of at most 65535 bytes`,非字串與超長同一訊息、不含值) | 安全相關:憑證(已套);長度上限 2026-12-12 ps1091(R-CLIENT-05):`token` 進 CONNECT 封包之 username 欄,超長者無法編碼 |
 | client | `port` | `rd.strictInt` `use:'port'` | 拒絕建構 | 決定憑證送往何處(主控裁示;已套) |
 | client | `clientId` | `rd.strict`＋`chkClientId`(非空字串、不含 `+`／`#`／`/`、UTF-8 ≤ 65523 位元組) | 拒絕建構(`invalid opt.clientId: must be a non-empty string without +, # or / of at most 65523 bytes`);未給／`undefined`／`null` 自動產生 `cl-<id>` | 已套(2026-12-11 ps927b,主控裁示 R5a;長度上限 2026-12-12 ps1082,理由見 R-CLIENT-04):clientId 決定收件 topic `wpubsub/res/<clientId>`(R-COMU-08)與持久 session(R-SESS-01),寬鬆讀取會靜默改用隨機 id 而失去離線補收;修前為 `rd` 寬鬆讀取、無效者自動產生 |
 | server | `host` | `rd.strict`,非空字串 | 拒絕建構(`invalid opt.host: must be a non-empty string`) | 已套(R-OPT-06):決定服務開在何處;未給／`undefined`／`null` 監聽全部介面 |
@@ -102,7 +102,7 @@
 
 - 非一般物件之 `opt`(類別實例、原型帶設定、`Map` 等)自 2026-12-04 起於兩建構子一律拒絕(因各有 strict 鍵);修前以 `lodash get` 讀(含繼承屬性).
 - worker 版:引數經結構化複製傳入 worker(類別實例變一般物件而被接受、函數如 `funLog` 於主執行緒拋 `DataCloneError`);建構於 worker 內拋出時,主執行緒收 `error` 事件(訊息同上),其後呼叫以同一訊息 reject(實測,試建之 `w-pubsub-client.wk.umd.js`).
-- 測試:`test/api-opt.test.mjs` R-OPT-02b(server port 有效值與未給/null)、02c(client 寬鬆鍵之 `opt.debug` 警告、不帶值;2026-12-11 起寬鬆鍵只剩 `timeReconnect`)、T-OPT-CID-01(`clientId` 給了而無效之 13 種值、存取器拋錯、`WPubsubClientComu` 提供者與僅調用者各 1,皆同步拋 V19 訊息且不連線)、T-OPT-CID-02(未給／`undefined`／`null` 自動產生 `cl-` 開頭,有效者含 `:`、`-` 原樣使用)、T-OPT-CID-03(兩建構子:65523 位元組之 `clientId` 以原值連線、65524 位元組同步拋 V19 訊息且不連線)、`test/unit-chk-client-id.test.mjs` T-CID-01~03(`chkClientId` 單元:無效值、有效值、65523／65524 邊界之單與多位元組)、03a(client `url`/`token`)、03b(client opt 非一般物件)、03c(client 有效值與 port 未給/null,以實際 TCP 連線目標驗)、03d(`timeReconnect` 上限)、04a/04b(兩建構子之無效 `port`,15 種)、05a~f(R-OPT-04).
+- 測試:`test/api-opt.test.mjs` R-OPT-02b(server port 有效值與未給/null)、02c(client 寬鬆鍵之 `opt.debug` 警告、不帶值;2026-12-11 起寬鬆鍵只剩 `timeReconnect`)、T-OPT-CID-01(`clientId` 給了而無效之 13 種值、存取器拋錯、`WPubsubClientComu` 提供者與僅調用者各 1,皆同步拋 V19 訊息且不連線)、T-OPT-CID-02(未給／`undefined`／`null` 自動產生 `cl-` 開頭,有效者含 `:`、`-` 原樣使用)、T-OPT-CID-03(兩建構子:65523 位元組之 `clientId` 以原值連線、65524 位元組同步拋 V19 訊息且不連線)、`test/unit-chk-client-id.test.mjs` T-CID-01~03(`chkClientId` 單元:無效值、有效值、65523／65524 邊界之單與多位元組)、03a(client `url`/`token`;`token` 之拒絕訊息 2026-12-12 ps1091 起為 `invalid opt.token: must be a string of at most 65535 bytes`,長度上限之案見 `test/api-token-limit.test.mjs` T-TOKEN-01~04)、03b(client opt 非一般物件)、03c(client 有效值與 port 未給/null,以實際 TCP 連線目標驗)、03d(`timeReconnect` 上限)、04a/04b(兩建構子之無效 `port`,15 種)、05a~f(R-OPT-04).
 - 變異(30 項皆殺):`tokens`/`storage`/`url`/`token`/兩處 `port` 改寬鬆讀取、拿掉元素檢測或索引、拿掉埠範圍或 `timeReconnect` 上限、改 `timeReconnect` 預設、opt 先展開再讀、白名單判定恆真、是否驗證改讀呼叫端原陣列、檢測前開啟資料庫、`chkUrl` 各檢查逐項拿掉、不改寫 `ssl`/`tls`.
 
 ### R-OPT-04 client 之 `opt.url` 須恰為 `<協定>://<主機>`(2026-12-04,ps894b)
@@ -212,20 +212,114 @@
 
 | 入口 | 超長之處置 |
 |---|---|
-| `WPubsubClient.subscribe`(字串、字串陣列、`{ 主題: { qos } }` 物件) | 整批不送出,於 `waitOnline()` 前 reject `invalid topic: must be a string of at most 65535 bytes`(陣列帶索引 `invalid topic[i]: …`),不含主題 |
-| `WPubsubClient.unsubscribe`(字串、字串陣列;物件形式非 mqtt.js 之取消訂閱用法,超長鍵仍同樣拒絕) | 同上 |
+| `WPubsubClient.subscribe`(字串、字串陣列、`{ 主題: { qos } }` 物件;2026-12-12 ps1091b 起型別、選項與 `qos` 之無效另依 R-CLIENT-07 拒絕,型別檢查先於長度) | 整批不送出,於 `waitOnline()` 前 reject `invalid topic: must be a string of at most 65535 bytes`(陣列帶索引 `invalid topic[i]: …`),不含主題 |
+| `WPubsubClient.unsubscribe`(字串、字串陣列;物件形式非 mqtt.js 之取消訂閱用法,2026-12-12 ps1091 起於型別檢查即拒絕,見 R-CLIENT-06) | 同上(型別與空字串之檢查先於長度) |
 | `WPubsubClient.publish` | R-CLIENT-03 之訊息 |
 | `WPubsubClientComu.reqServiceFunc`(組出之 `serviceName:func`) | R-COMU-07 之 `chkTopicPub`,同 R-CLIENT-03 之訊息 |
 | `new WPubsubClientComu` 之 `funcs`(組出之請求 topic) | 經 `subscribe` 逐項 reject:該 func 不訂閱、`console.log` 記錄固定訊息(不含主題),建構不拋、其餘 func 照常 |
 | `opt.clientId`(收件 topic `wpubsub/res/<clientId>`) | 建構即拒絕(R-OPT-02) |
 
   - `WPubsubServer` 無收 topic 之公開函數.
-  - `subscribe`、`unsubscribe` 之 topic 取呼叫當下之淺副本(`snapTopic`:陣列 `slice`、物件展開)再檢查、等上線、送出:檢查之主題即送出之主題,呼叫端等待期間增刪主題不影響(各主題之 `{ qos }` 物件仍為原參考,不影響主題長度).
-  - 非字串之 topic 不屬本檢查(原樣交 mqtt.js).
+  - `subscribe`、`unsubscribe` 之 topic 取呼叫當下之副本(`snapTopic`:陣列 `slice`;一般物件〔wsemi `isPlainObj`〕以 `Object.fromEntries(Object.entries(…))` 複製自有可列舉屬性,2026-12-12 ps1091b 起各主題之選項物件〔值為一般物件者〕亦各複製一層;其餘〔字串、非一般物件〕原樣回傳以保留型別供 R-CLIENT-06、R-CLIENT-07 之檢查判定)再檢查、等上線、送出:檢查之主題與選項即送出者,呼叫端等待期間增刪主題或改寫選項不影響(ps1091b 前各主題之 `{ qos }` 物件為原參考,等待期間改寫其 `qos` 會改變送出者).
+  - 非字串之 topic 不屬長度檢查(長度檢查只量字串):`unsubscribe` 由 R-CLIENT-06、`subscribe` 由 R-CLIENT-07 之型別檢查先行拒絕.
 - why(實測,mqtt 5.17.0、mqtt-packet 9.0.2):mqtt-packet 之 `writeString` 對超過 65535 之長度取不到長度欄位(`writeNumberCached` 得 `undefined`),於固定標頭與 messageId 已寫出後拋 `ERR_INVALID_ARG_TYPE`:該呼叫 reject 原生 `TypeError`,連線停在半個封包(其後之訂閱與 `clear()` 懸置),mqtt.js 先前註冊之內部 Promise 於斷線(含 broker 之 keep-alive 逾時,約 90 秒)時拒絕而無人處理,行程結束.broker(aedes)無缺陷.屬第三方套件內部行為,於本套件擋下,不向上游通報.
-- 盤點:Grep `chkByteLen\(` 於 `src/`(須 5:定義 1、`chkTopicPub` 1、`chkClientId` 1、`errTopicLong` 1、`procSubscribe` 之記錄 1);Grep `errTopicLong\(tp\)`(須 2:`subscribe`、`unsubscribe`);Grep `client\.(subscribe|unsubscribe)\(tp` (須 2,送出者為副本);Grep `client\.(subscribe|unsubscribe|publish)\(` 於 `src/WPubsubClient.mjs`(須 3,新增送出站點時對照本表).
-- 站點(2026-12-12):`src/chkByteLen.mjs`;`src/WPubsubClient.mjs:48-70`(`snapTopic`、`errTopicLong`)、`:309-323`(`subscribe`)、`:343-356`(`unsubscribe`)、`:376-377`(`publish`).
+- 盤點:Grep `chkByteLen\(` 於 `src/`(須 6:定義 1、`chkTopicPub` 1、`chkClientId` 1、`errTopicLong` 1、`procSubscribe` 之記錄 1、`opt.token` 之讀取 1〔R-CLIENT-05〕);Grep `errTopicLong\(tp\)`(須 2:`subscribe`、`unsubscribe`);Grep `client\.(subscribe|unsubscribe)\(tp` (須 2,送出者為副本);Grep `client\.(subscribe|unsubscribe|publish)\(` 於 `src/WPubsubClient.mjs`(須 3,新增送出站點時對照本表).
+- 站點(2026-12-12):`src/chkByteLen.mjs`;`src/WPubsubClient.mjs:51-59`(`snapTopic`)、`:64-73`(`errTopicLong`)、`:392-426`(`subscribe`)、`:429-455`(`unsubscribe`)、`:458`(`publish` 起;2026-12-12 ps1091、ps1091b 加入 `errTopicUnsub`、`errTopicSub`、`errSubQos`、`isQos` 與 `token` 之讀取後,行號為 ps1091b 當時).
 - 測試:`test/api-topic-limit.test.mjs`(埠 8778)T-TOPIC-01(`subscribe`:恰 65535 位元組之單、多位元組與混合照常;超過者 reject、server 無該訂閱、同一連線其後照常)、02(`unsubscribe` 同)、03(`publish` 邊界,行為保持)、04(陣列與物件形式:任一超長即整批不送出;陣列帶索引)、05(未上線即 reject;副本)、06(`reqServiceFunc` 組出之 topic 65535／超過)、07(`funcs` 超長:其餘照常、記錄固定訊息、無未處理之拒絕)、08(子行程於 Node 預設行為下 6 情境:行程存活、固定訊息、其後訂閱照常、`clear()` 返回;子行程為 `test/tools/childLongTopic.mjs`);`unit-chk-topic-pub.test.mjs` R-CLIENT-03f 同驗 `chkByteLen` 之 65535 邊界.
+
+### R-CLIENT-05 進入 MQTT 封包之字串 opt 須限長:`opt.token` 至多 65535 位元組(2026-12-12 新增,排程第 1091 項)
+
+- 規則:
+  - `opt.token` 進入 CONNECT 封包之 `username` 欄;MQTT 字串欄位以 2 位元組記長度,UTF-8 位元組數上限 65535.`WPubsubClient` 以 `rd.strict('token', '', (v) => isstr(v) && chkByteLen(v), 'a string of at most 65535 bytes')` 讀取(長度判定只有 `src/chkByteLen.mjs`,R-CLIENT-04):給了而非字串或超長即同步拋 `invalid opt.token: must be a string of at most 65535 bytes`(非字串與超長同一固定訊息,不含 token),先於 `mqtt.connect`、不發起任何連線.`WPubsubClientComu` 先建構 `WPubsubClient`,故同規則同訊息;其自身對 `token` 之寬鬆讀取(遮罩用)到不了超長者.
+  - K3 例外:`token` 為安全相關,給了而無效即拒絕建構,不改用預設(同 R-OPT-02 之 `token` 列).未給(`undefined`、`null`)與 `''` 同為不帶憑證:一次性探測見傳給 MQTT 之 `username` 皆為 `''`(外審追問之核實;api-opt R-OPT-03c 只釘住「不拒絕、照常連線」).
+  - 進入 MQTT 封包之字串全集(新增進入封包之字串 opt 時須併入此表並限長):
+
+| 字串 | 來源 | 進入之封包欄位 | 長度之處置 |
+|---|---|---|---|
+| `clientId` | `opt.clientId`(未給者自動產生 `cl-<id>`,短) | CONNECT `clientId` | `chkClientId` 至多 65523 位元組(R-CLIENT-04、R-OPT-02) |
+| `token` | `opt.token` | CONNECT `username` | 本條:至多 65535 位元組,超長拒絕建構 |
+| `password` | 常數 `''` | CONNECT `password` | 不收使用者輸入 |
+| topic(訂閱、取消訂閱、發布) | `subscribe`、`unsubscribe`、`publish`、`reqServiceFunc`、`funcs`、收件 topic | SUBSCRIBE、UNSUBSCRIBE、PUBLISH `topic` | R-CLIENT-03、R-CLIENT-04 |
+| payload | `publish` 之 `msg` | PUBLISH `payload` | 二進位長度欄位為 4 位元組(MQTT 上限約 256 MB),**本輪未測**(需大量記憶體) |
+| will(`will.topic`、`will.payload`) | 本套件不設 | — | 不適用:`mqtt.connect` 之選項只有 `clientId`、`username`、`password`、`clean`、`reconnectPeriod` |
+| `url`、`port` | `opt.url`、`opt.port` | 不進封包(連線目標) | R-OPT-04;WebSocket 之 URL 不屬 MQTT 封包 |
+
+  - `WPubsubServer` 無進入封包之字串 opt:`opt.tokens` 只與連線之 `username` 比對、不寫入封包;broker(aedes)之建構選項只有 `persistence`、`authenticate`、`preConnect`.
+- why(實測,mqtt 5.17.0、mqtt-packet 9.0.2,修前):超長 `token` 使 `new WPubsubClient` 同步拋原生 `TypeError`(`The "chunk" argument must be of type string or an instance of Buffer, TypedArray, or DataView. Received undefined`);但 `MqttClient` 已建立、CONNECT 已寫出固定標頭而停在半個封包,**其後約 30 秒 broker 逾時關閉該連線,mqtt.js 之重連計時器再寫 CONNECT 又拋同一 `TypeError`,為計時器回呼內之未捕捉例外,行程結束**(子行程實測離開碼 11〔探測腳本之未捕捉例外處理〕;mocha 內則於任一後續案被判為 `Uncaught TypeError`).建構時之 `try/catch` 擋不住.屬第三方套件內部行為,於本套件擋下,不向上游通報.
+- 盤點:Grep `mqtt\.connect\(` 於 `src/`(須 1:`WPubsubClient`;`WPubsubClientComu`、`WPubsubServer` 無);其選項物件之鍵須恰為 `clientId`、`username`、`password`、`clean`、`reconnectPeriod`(新增鍵,尤其 `will`、`properties`,先併入上表);Grep `rd\.strict\('token'`(須 1,且含 `chkByteLen`);Grep `username:`(須 1,值為 `token`).
+- 站點(2026-12-12,ps1091c 重核行號):`src/WPubsubClient.mjs:306-307`(讀取)、`:322-328`(`mqtt.connect` 選項);`src/WPubsubClientComu.mjs` 之 JSDoc.
+- 測試:`test/api-token-limit.test.mjs`(埠 8779)T-TOKEN-01(`WPubsubClient`:65536 單位元組、65538 多位元組、65537 混合各建構同步拋固定訊息,訊息與 `debug` 記錄不含 token,不發起連線〔`spyMqttConnect`〕)、02(恰 65535 位元組之單、多位元組與混合照常連線並通過 broker 之白名單驗證;同長度而不在白名單者被拒)、03(`WPubsubClientComu` 提供者與僅調用者超長同訊息、不連線;恰 65535 位元組之提供者照常訂閱)、04(子行程於 Node 預設行為下 3 情境:建構拋固定訊息、未發起連線、行程存活、其後之用戶端照常、`clear()` 返回;子行程為 `test/tools/childLongToken.mjs`);`test/api-opt.test.mjs` R-OPT-03a(非字串之 token 同一新訊息)、R-OPT-03c(`token` 為 `undefined`、`null` 視同未給而不拒絕,行為保持).
+
+### R-CLIENT-06 `unsubscribe` 之引數只收非空字串或非空字串之陣列(2026-12-12 新增,排程第 1091 項)
+
+- 規則:`src/WPubsubClient.mjs` 之 `errTopicUnsub(tp)` 為單一判定(`tp` 為 `snapTopic` 之副本;字串與非空字串以 wsemi 之 `isstr`、`isestr` 判定,不用 `typeof`),`unsubscribe` 於 `waitOnline()` 前先 `errTopicUnsub(tp) || errTopicLong(tp)`,有訊息即 `Promise.reject(<固定訊息>)`、不送出、不等待上線、不中斷連線;訊息不含引數之值:
+
+| 引數 | 處置(固定訊息) |
+|---|---|
+| 非字串且非陣列(物件〔含 `{ 主題: { qos } }`、空物件〕、數字、`NaN`、布林、bigint、symbol、函數、包裝字串 `new String`、類陣列物件、`Date`、`Map`、`Set`、`null`、`undefined`) | `invalid topic: must be a string or an array of strings` |
+| 空字串 `''` | `invalid topic: must be a non-empty string` |
+| 陣列之項非非空字串(數字、`null`、`undefined`、空洞、物件、巢狀陣列、包裝字串、symbol、bigint、`''`) | `invalid topic[i]: must be a non-empty string`(`i` 為首個無效項之索引) |
+| 非空字串、非空字串之陣列 | 照常(先過本檢查,再過 R-CLIENT-04 之長度檢查;無效項在前、超長項在後亦報無效項之索引) |
+| 空陣列 `[]` | 不屬本檢查:維持 mqtt.js 以 `Error('Invalid topic empty_topic_list')` reject(不送出、連線不中斷) |
+| 讀取即拋錯之引數(已撤銷之 Proxy、取值拋錯之 Proxy 陣列) | 維持:`unsubscribe` 為 async,同步拋錯成 rejection(原生訊息),不中斷連線 |
+
+  - 與 `subscribe` 不對稱:`subscribe` 收 `{ 主題: { qos } }` 物件(mqtt.js 之 `subscribe` 支援),`unsubscribe` 不收.
+- why(實測,mqtt 5.17.0、mqtt-packet 9.0.2,修前):mqtt.js 之 `unsubscribe` 只取字串與陣列,其他型別之 `unsubscriptions` 為空;mqtt-packet 對空或無效之取消清單 `stream.destroy('Invalid unsubscriptions')`,連線被銷毀:該呼叫 reject `Connection closed`、client 觸發 `offline`、`close` 後重連;`''`(含陣列之 `''` 項)亦同(broker 端判協定錯誤).`null`、`undefined` 與陣列之非字串項以原生 `TypeError` reject(連線不中斷).
+- 同類之 `subscribe`(`''`、包裝字串 `new String`、類陣列物件、陣列含 `''` 使連線被中斷,且因 session 重送訂閱而**反覆重連**,實測 1.2 秒內 `close` 6 次):本條首輪列為範圍外,2026-12-12 ps1091b 經主控裁示於同一版本修,見 R-CLIENT-07.
+- 盤點:Grep `errTopicUnsub\(` 於 `src/`(須 2:定義、`unsubscribe` 之呼叫);Grep `client\.unsubscribe\(` 於 `src/`(須 1,引數為 `tp`);`unsubscribe` 之呼叫處以 `snapTopic` 副本檢查與送出(R-CLIENT-04).
+- 站點(2026-12-12):`src/WPubsubClient.mjs:80-93`(`errTopicUnsub`)、`:429-455`(`unsubscribe`,檢查在 `:432-436`;ps1091b 當時之行號).
+- 測試:`test/api-unsub-arg.test.mjs`(埠 8780)T-UNSUB-01(非字串非陣列之 16 種引數各 reject 固定訊息,其後 `connect`／`close`／`offline` 計數為 1／0／0、server 無 `client-out`、既有訂閱照常)、02(空字串、陣列之 11 種無效項帶索引;型別檢查先於長度;超長之既有訊息維持)、03(有效之字串與陣列照常取消且生效;空陣列維持被拒且連線不中斷)、04(尚未上線即 reject,不等待;其後於同一埠起 broker 使之上線,上線後無 `close`、server 無 `client-out`、訂閱與發布往返照常,證明無效引數不於上線時送出——「呼叫後仍排入上線後送出」之變異以 `Connection closed` 轉紅)、05(已撤銷之 Proxy〔原生 `TypeError`〕與取值拋錯之 Proxy 陣列〔該存取器之 `Error('boom')`〕:以原生拋出之錯誤 rejection、不同步拋出、連線不中斷);`test/api-topic-limit.test.mjs` T-TOPIC-02、04、05、08(超長之取消維持原訊息).
+
+### R-CLIENT-07 `subscribe` 之引數只收非空字串、非空字串之陣列與 `{ 主題: { qos } }` 之一般物件,`qos` 須為 0、1、2(2026-12-12 新增,排程第 1091b 項)
+
+- 規則:`src/WPubsubClient.mjs` 之 `errTopicSub(tp)`、`errSubQos(tp, qos)` 與 `isQos(v)`(`v === 0 || v === 1 || v === 2`)為單一判定(`tp` 為 `snapTopic` 之副本,R-CLIENT-04;字串、非空字串、一般物件以 wsemi 之 `isstr`、`isestr`、`isPlainObj` 判定,不用 `typeof`),`subscribe` 於 `waitOnline()` 前先 `errTopicSub(tp) || errTopicLong(tp) || errSubQos(tp, qos)`,有訊息即 `Promise.reject(<固定訊息>)`、整批不送出、不等待上線、不中斷連線;訊息不含引數之值:
+
+| 引數 | 處置(固定訊息) |
+|---|---|
+| 非字串、非陣列、非一般物件(數字、`NaN`、布林、bigint、symbol、函數、包裝字串 `new String`、`Date`、`Map`、`Set`、類別實例、原型非 `Object.prototype`／`null` 之物件、`null`、`undefined`) | `invalid topic: must be a string, an array of strings or a { topic: { qos } } object` |
+| 空字串 `''`、物件之空鍵 | `invalid topic: must be a non-empty string` |
+| 陣列之項非非空字串(數字、`null`、`undefined`、空洞、物件、巢狀陣列、包裝字串、symbol、bigint、`''`) | `invalid topic[i]: must be a non-empty string`(`i` 為首個無效項之索引) |
+| 物件之某項值非一般物件(`null`、`undefined`、數字〔含 `0`、`NaN`〕、`0n`、字串〔含 `''`〕、布林、陣列、函數、類別實例、原型非 `Object.prototype`／`null` 之物件),或其 `qos` 非 0、1、2 或非自有可列舉屬性(含未給、字串、`null`、包裝數字、布林、bigint、`3`、`-1`、`1.5`、`NaN`、不可列舉、於原型) | `invalid topic: must be an object whose values are objects with qos 0, 1 or 2`(首個無效項;類陣列物件 `{ length: 1, 0: 't' }` 亦屬此) |
+| 第 2 引數 `qos` 非 0、1、2(`null`、字串、布林、物件、陣列、包裝數字、`3`、`-1`、`1.5`、`NaN`、`Infinity`、bigint、symbol、函數;**只於字串與陣列形式檢查**) | `invalid qos: must be one of 0, 1, 2`(未給〔`undefined`〕為預設 2) |
+| 非空字串、非空字串之陣列、`{ 主題: { qos: 0\|1\|2 } }` | 照常(先過本檢查,再過 R-CLIENT-04 之長度檢查,最後才是 `qos` 引數;無效項在前、超長項在後亦報無效項) |
+| 空陣列 `[]`、無主題之物件(`{}`、僅有 `resubscribe`) | 不屬本檢查:維持 mqtt.js 以 `Error('Invalid topic empty_topic_list')` reject(不送出、連線不中斷) |
+| 讀取即拋錯之引數(已撤銷之 Proxy、取值拋錯之 Proxy 陣列或物件、取值拋錯之存取器) | 維持:`subscribe` 為 async,同步拋錯成 rejection(原生訊息),不中斷連線 |
+
+  - 物件形式之鍵 `resubscribe` 為 mqtt.js 之旗標(`ISubscriptionMap.resubscribe`,取後自物件刪除),不是主題,不檢查其值;各主題選項之其餘鍵(`nl`、`rap`、`rh` 等,協定版本 4 不使用)不檢查,只檢查 `qos`.
+  - 第 2 引數於物件形式不檢查:mqtt.js 取各主題之選項為準(`subOptions = subOptions || opts`,值皆為非空物件時第 2 引數不被讀取),修前 `subscribe({ t: { qos: 1 } }, 3)` 即照常以 qos 1 訂閱,屬行為保持(T-SUB-04 之物件形式案).
+  - **修前可用而改拒絕者**(嚴格化,列需裁示並載於 README):`qos` 為 `3`、`-1`、`1.5`、`NaN`(第 2 引數之字串與陣列形式,或某項之 `qos`;原靜默以 QoS 0 訂閱,broker 授予 0)、某項之值為 falsy(`null`、`undefined`、`0`、`false`、`''`、`NaN`、`0n`;原因 mqtt.js 之 `subOptions || opts` 改用第 2 引數為 `qos`)、類別實例或原型非 `Object.prototype`／`null` 之主題物件或某項之值(原如一般物件讀取)、某項之 `qos` 非自有可列舉屬性(原型提供或 `enumerable: false`;原可讀到,副本只取自有可列舉屬性).以上已逐一對修前版實測確認(皆 resolve),列需裁示①.
+  - 與 `unsubscribe` 之差異(R-CLIENT-06):`unsubscribe` 不收物件形式,`subscribe` 收一般物件;兩者皆不收包裝字串、類陣列物件、`Date`、`Map`、`Set`、類別實例。
+- why(實測,mqtt 5.17.0、mqtt-packet 9.0.2,修前;探測腳本與逐項結果見該輪證據):`''`、包裝字串、陣列之 `''` 或包裝字串項、物件之空鍵、值為 `{}`／數字／字串／布林／陣列／函數或其 `qos` 為字串／`null`／`undefined`／布林／包裝數字、類陣列物件、第 2 引數為 `null`／字串／布林／物件／包裝數字,皆使 mqtt.js 產生無效之訂閱清單,mqtt-packet 對其 `stream.destroy`:該呼叫 reject `Connection closed`,client 觸發 `offline`、`close` 後重連;**mqtt.js 於送出前已把該清單記入其重訂清單(`_resubscribeTopics`),每次重連都再送出而再被銷毀,反覆重連**(實測 1.2 秒內 `close` 6 次,其後之訂閱亦 reject 或懸置).`null` 之 topic 與陣列之非字串項(數字、`null`、`undefined`、空洞、物件、巢狀陣列、symbol、bigint)以原生 `TypeError` reject;數字、布林、bigint、symbol、函數、`undefined`、`Date`、`Map`、`Set`、`[]`、`{}` 以 `Error('Invalid topic empty_topic_list')` reject(後兩類連線不中斷);`qos` 為 `3`、`-1`、`1.5`、`NaN` 者 mqtt.js 照常送出,broker 授予 qos 0(靜默降級).屬第三方套件內部行為,於本套件擋下,不向上游通報.
+- 盤點:Grep `errTopicSub\(` 於 `src/`(須 2:定義、`subscribe` 之呼叫);Grep `errSubQos\(` 於 `src/`(須 2);Grep `isQos\(` 於 `src/`(須 3:定義、`errTopicSub` 內 1、`errSubQos` 內 1);Grep `client\.subscribe\(` 於 `src/`(須 1,引數為 `tp`);Grep `\.subscribe\(` 於 `src/WPubsubClientComu.mjs`(須 2:`ensureInbox` 之 `wpc.subscribe(inboxTopic, 2)`、`procSubscribe` 之 `wpc.subscribe(topic, 2)`;前者為 `wpubsub/res/<clientId>` 之字串、後者為 `${serviceName}:${func}` 之組出字串〔R-COMU-07 已驗 `serviceName`、`func` 為非空字串〕,`qos` 皆字面量 2,故無須改動);`subscribe` 之呼叫處以 `snapTopic` 副本檢查與送出.
+- 站點(2026-12-12):`src/WPubsubClient.mjs:51-59`(`snapTopic`)、`:97-99`(`isQos`)、`:107-134`(`errTopicSub`)、`:139-144`(`errSubQos`)、`:394-428`(`subscribe`,檢查在 `:401-405`,送出在 `:414`;ps1091c 於類別 JSDoc 加 2 行,原 `:392-426`、`:399-403`、`:412` 後移 2).
+- 測試:`test/api-sub-arg.test.mjs`(埠 8781)T-SUB-01(非字串、非陣列、非一般物件之 15 種引數各 reject 固定訊息,其後 `connect`／`close`／`offline` 計數為 1／0／0、server 無 `client-out`、無新增之 SUBSCRIBE、既有訂閱照常)、02(空字串、陣列之 11 種無效項帶索引、整批不送出;型別檢查先於長度)、03(物件之空鍵與各種無效之值或 `qos`,含其前有有效主題者整批不送出、類陣列物件)、04(第 2 引數之 16 種無效值於字串與陣列形式 reject、物件形式不檢查而照常訂閱、主題無效者先報主題、未給為 2)、05(有效之字串、字串陣列、物件〔各主題 `qos`、其他選項、無原型、`resubscribe` 旗標〕照常訂閱且發布往返確已生效;`[]`、`{}`、僅有 `resubscribe` 維持 mqtt.js 之 Error 且連線不中斷)、06(尚未上線即 reject 不等待;其後於同一埠起 broker 使之上線,上線後無 `close`、server 無 `client-out`、server 只收到上線後之有效訂閱)、07(尚未上線時改寫物件之鍵與某項之 `qos`,送出者仍為呼叫當下之內容)、08(已撤銷之 Proxy、取值拋錯之 Proxy 陣列與物件、取值拋錯之存取器:以原生拋出之錯誤 rejection、不同步拋出、連線不中斷);`test/api-topic-limit.test.mjs` T-TOPIC-01、04、05、08(超長之訂閱維持原訊息,T-TOPIC-05 之物件形式副本語意).
+- 殘餘(未修,列需裁示):mqtt.js 對 `[]`、`{}`、不合萬用字元規則之主題(如 `a#b`)仍以 `Error('Invalid topic <值>')` reject 且訊息回顯該值(與 R-CLIENT-04 之「不含主題」略有出入,連線不中斷;ps1091 時已列需裁示、決議不處理);第 2 引數於物件形式不檢查(上述).
+
+### R-CLIENT-08 `publish` 之 `qos` 引數只收 0、1、2(2026-12-12 新增,排程第 1091c 項)
+
+- 規則:`src/WPubsubClient.mjs` 之 `publish(topic, msg, qos = 2)` 於 topic 檢查(`chkTopicPub`,R-CLIENT-03)之後、`waitOnline()` 與 msg 之處理(`JSON.stringify`)之前,以與 `subscribe` 同一之 `isQos(qos)`(R-CLIENT-07;`v === 0 || v === 1 || v === 2`,嚴格相等,不轉型、不讀屬性)判定,不合即 `Promise.reject('invalid qos: must be one of 0, 1, 2')`(與 `subscribe` 第 2 引數同一固定訊息,不含引數之值)、不送出、不等待上線、不中斷連線.檢查依序為 topic、`qos`、msg 之處理.主控裁示(ps1091b 複審,③A):`publish` 之 `qos` 與 `subscribe` 一致,位置引數之 `qos` 無效即拒絕(dspec K3 草案之「無效即改用預設」不適用於位置引數)。
+
+| 第 3 引數 `qos` | 處置 |
+|---|---|
+| `0`、`1`、`2`(含 `-0`,`-0 === 0`) | 照常(行為保持) |
+| 省略、`undefined` | 預設 2(行為保持;預設值只對 `undefined` 生效,`null` 不是未給) |
+| `null`、字串(含 `'1'`、`'0'`、`''`、`'x'`)、`NaN`、`Infinity`、`-Infinity`、`3`、`-1`、`1.5`、布林、物件、陣列(含 `[1]`)、包裝數字、bigint、symbol、函數、含 `valueOf` 之物件 | `invalid qos: must be one of 0, 1, 2` |
+| 讀取即拋錯之值(已撤銷之 Proxy、各陷阱拋錯之 Proxy、`valueOf`／`toString`／`Symbol.toPrimitive` 拋錯之物件) | 同上(嚴格相等不轉型、不觸發陷阱;修前為原生 `TypeError`) |
+
+  - **內部呼叫站點全集**(新增 `publish` 呼叫時併入並確認 `qos` 為字面量 0／1／2 或已驗證之值):
+
+| 站點 | `qos` | 判定 |
+|---|---|---|
+| `src/WPubsubClientComu.mjs`:`wpc.publish(replyTo, stmg, 2)`(回應)、`wpc.publish(topic, stmg, 2)`(請求) | 字面量 `2` | 有效,無須改動 |
+| `src/WPubsubClient.mjs`:`client.publish(topic, payload, { qos }, …)` | 已過本檢查之值 | 唯一之真實送出點 |
+| README、JSDoc 範例、`scl.mjs` | 字面量 `2` | 有效 |
+
+  - 修前可用而改拒絕者(嚴格化,載於 README):`qos` 為 `null`、`''`、`NaN`、`false`、`0n`(修前 resolve `done`,以 QoS 0 送出)、`'1'`、`'2'`、`[1]`、`[2]`、`new Number(1)`、`new Number(2)`、`1n`、`2n`(修前 resolve `done`,以該 QoS 送出),以及 `'0'`、`[0]`、`new Number(0)`(修前 resolve `done`,但封包畸形而未送達:server 端 4 秒內 0 筆,其後同一連線之下一個封包使 broker 斷線,見下 why 與經驗檔該節).`qos` 為其餘無效值(含 `'x'`、`'3'`、`'00'`、`3`、`3n`、`new Number(3)`、`[3]`、`[1,2]` 等)者修前即以原生 `TypeError` reject,改為固定訊息.上列各值之修前結果皆由修前鏡像根逐值實測(含 6 種有效值共 42 種形式,不憑推論;`'0'`、`[0]`、`new Number(0)` 另以「其後再發有效封包」實測連線之下場).
+- why(實測,mqtt 5.17.0、mqtt-packet 9.0.2,修前):`publish` 不檢查 `qos`,直接以 `{ qos }` 交 mqtt.js;mqtt.js 對 `3`、`-1`、`1.5`、`Infinity`、`true`、`{}`、`[]`、`'x'`、`'3'`、`'00'`、`3n`、`new Number(3)`、`[3]`、`[1,2]`、symbol、函數、含 `valueOf` 之物件以原生 `TypeError('Cannot read properties of undefined (reading \'0\')')` reject(已撤銷之 Proxy 為 `Cannot perform 'get' on a proxy that has been revoked`;因 mqtt-packet `writeToStream.js:356` 以 `qos` 之屬性鍵索引 `PUBLISH_HEADER`,鍵為 `'0'`、`'1'`、`'2'` 者命中,其餘得 `undefined`,故數字字串、`[1]`、包裝數字、bigint 僅 0、1、2 之值通過),對 `null`、`''`、`NaN`、`false`、`0n`(`qos || 0` 為 0)以 QoS 0 送出、對 `'1'`、`'2'`、`[1]`、`[2]`、`new Number(1)`、`new Number(2)`、`1n`、`2n` 以該 QoS 送出(皆靜默 resolve `done`);呼叫當下連線皆不中斷(與 `subscribe` 之 `qos` 無效使連線立即中斷者不同),**唯 `'0'`、`[0]`、`new Number(0)` 例外**(三者為真值而 `> 0` 為假):mqtt-packet 為其產生之封包畸形(`generate({ qos: '0' })` 得 `30 06 00 01 61 62`,剩餘長度 6 而其後只有 4 位元組),broker 多等 2 位元組而把同一連線上下一個封包之開頭併入,該筆被誤解為 payload 殘缺之 PUBLISH(server 端收到一筆空 payload),其後之解析錯亂使 broker 切斷連線、用戶端重連(`client-out` 1、`connect` 2、`close` 1;`'0'` 於修前鏡像 4 次皆重現,`[0]`、`new Number(0)` 各 1 次同,修後 0 次).尚未上線時,修前 `publish` 先等待上線才得上述結果.屬第三方套件內部行為,於本套件擋下,不向上游通報.
+- 盤點:Grep `isQos\(` 於 `src/`(須 4:定義、`errTopicSub` 內 1、`errSubQos` 內 1、`publish` 內 1;R-CLIENT-07 之「須 3」為 ps1091b 當時);Grep `invalid qos: must be one of 0, 1, 2` 於 `src/`(須 4:程式 2〔`errSubQos`、`publish`〕、類別 JSDoc 2〔`publish` 段、`subscribe` 段〕);Grep `\.publish\(` 於 `src/`(須 3 處呼叫:`WPubsubClientComu.mjs` 2 + `WPubsubClient.mjs` 之 `client.publish` 1,另 JSDoc 範例 1,對照上表);`client.publish(` 之 `qos` 須為已過 `isQos` 之變數.
+- 站點(2026-12-12):`src/WPubsubClient.mjs:97-99`(`isQos`)、`:460-499`(`publish`;topic 檢查在 `:467-469`,`qos` 檢查在 `:471-474`,`waitOnline()` 在 `:477`,送出在 `:489`)、JSDoc 在類別說明之 `publish` 段(`:153-156`).
+- 測試:`test/api-pub-qos.test.mjs`(埠 8782)T-PUBQ-01(`qos` 為 0、1、2、`-0`、省略、`undefined` 照常發布,server 端收到之 `qos` 依序為 0、1、2、0、2、2,訂閱者收到,每則只一筆)、T-PUBQ-02[形式](33 種無效值各一案:reject 固定訊息、不同步拋出、其後 `connect`／`close`／`offline` 計數為 1／0／0、server 無 `client-out`、server 端自此 client 新增之 PUBLISH 只有其後之兩筆有效發布〔一筆 QoS 1 確認連線完好、一筆 QoS 2 為收尾——aedes 並行處理同一段 socket 資料內之封包,QoS 2 須先持久化,其 `publish` 事件可晚於其後之 QoS 1,收尾之 QoS 2 發布完成〔PUBCOMP〕後才數筆數,使以 QoS 2 誤送出之錯誤實作〔`'2'`、`[2]`、`new Number(2)`、`2n`〕亦被抓到〕)、03(讀取即拋錯之值同 reject)、04(topic 之檢查先於 `qos`:7 種無效 topic × `qos` 為 3 與 `null` 皆報 topic;`qos` 之檢查先於 msg 之處理:循環參考之 msg 配無效 `qos` 報 `qos`、配有效 `qos` 維持原生 `TypeError`)、05(尚未上線即 reject 不等待,topic 與 `qos` 皆無效報 topic;其後於同一埠起 broker 使之上線,server 只收到上線後之有效發布)、06(被拒後同一 client 之有效發布 0、1、2、省略各 3 輪與訂閱照常且順序不變).
+- 殘餘(未修):`msg` 之處理不檢查——循環參考、`BigInt` 等 `JSON.stringify` 拋錯者於 `qos` 有效時仍以原生 `TypeError` reject(尚未上線時先等待上線),連線不中斷,不送出;`msg` 為 `undefined` 時 payload 為 `{}`(`msg` 欄位被 JSON 略去,接收端得 `''`).
 
 ### R-LOG-01 console 之輸出不含連線憑證
 
@@ -297,6 +391,10 @@
 | R-CLIENT-03d~f | 見 R-CLIENT-03(`chkTopicPub` 單元:萬用字元位置、非字串與空字串、位元組邊界) | `test/unit-chk-topic-pub.test.mjs` |
 | T-TOPIC-01~08 | 見 R-CLIENT-04(超長 topic 於各入口拒絕、65535 邊界、陣列與物件形式、副本、子行程不崩潰) | `test/api-topic-limit.test.mjs` |
 | T-CID-01~03 | 見 R-OPT-02、R-CLIENT-04(`chkClientId` 單元:無效值、有效值、65523／65524 邊界) | `test/unit-chk-client-id.test.mjs` |
+| T-TOKEN-01~04 | 見 R-CLIENT-05(`opt.token` 逾 65535 位元組拒絕建構、65535 邊界、`WPubsubClientComu` 同規則、子行程於 Node 預設行為下不使行程結束) | `test/api-token-limit.test.mjs` |
+| T-UNSUB-01~05 | 見 R-CLIENT-06(`unsubscribe` 引數型別:非字串非陣列、空字串、陣列之無效項、有效者照常、未上線即 reject、讀取即拋錯之引數;皆不中斷連線) | `test/api-unsub-arg.test.mjs` |
+| T-SUB-01~08 | 見 R-CLIENT-07(`subscribe` 引數型別:非字串非陣列非一般物件、空字串與陣列之無效項、物件形式之空鍵與無效之值或 `qos`、第 2 引數 `qos`、有效者照常且確已生效與 `[]`／`{}` 維持 mqtt.js 之 Error、未上線即 reject 且不於其後上線時送出、未上線期間改寫選項不影響送出者、讀取即拋錯之引數;皆不中斷連線) | `test/api-sub-arg.test.mjs` |
+| T-PUBQ-01~06 | 見 R-CLIENT-08(`publish` 之 `qos`:0、1、2、`-0`、省略、`undefined` 照常且 server 端收到之 `qos` 正確、33 種無效值各 reject 固定訊息且不送出、讀取即拋錯之值、topic 之檢查先於 `qos` 且 `qos` 先於 msg 之處理、未上線即 reject 且不於其後上線時送出、被拒後同一 client 之發布與訂閱照常;皆不中斷連線) | `test/api-pub-qos.test.mjs` |
 | R-EVENT-01a~i、02a~g、03a~g、04a~c、05a~h | 見 R-EVENT-01~05(監聽器隔離與通報;01、02 以子行程在 Node 預設行為下驗) | `test/api-listener-isolation.test.mjs` |
 | T-OPT-CID-01/02、T-HOST-01~04、T-COMU-SVC-01a | 見 R-OPT-02(`clientId` 嚴格讀取)、R-OPT-06(`opt.host`)、R-COMU-08(建構之保留前綴) | `test/api-opt.test.mjs` |
 | T-COMU-ISO-01~03、T-COMU-REPLY-01、T-COMU-SVC-01b、T-COMU-INBOX-01 | 見 R-COMU-08(呼叫端互不可見、訂閱分離、信任邊界之記錄、`replyTo` 驗證、`reqServiceFunc` 之保留前綴、`clientId` 長度上限與收件 topic) | `test/api-comu-iso.test.mjs` |
@@ -322,6 +420,10 @@
 | `api-comu-iso.test.mjs` | 8776 | `test/_tmp/api-comu-iso/db` |
 | `api-session.test.mjs` | 8777 | `test/_tmp/api-session/db` |
 | `api-topic-limit.test.mjs` | 8778(T-TOPIC-05 以 `listen(0)` 取得之埠稍後啟動;T-TOPIC-08 之 `tools/childLongTopic.mjs` 各子行程用 `listen(0)` 取得之埠、只綁 127.0.0.1) | `test/_tmp/api-topic-limit/` 下 `db`、`db-late`、各子行程一夾 |
+| `api-token-limit.test.mjs` | 8779(T-TOKEN-04 之 `tools/childLongToken.mjs` 各子行程用 `listen(0)` 取得之埠、只綁 127.0.0.1) | `test/_tmp/api-token-limit/` 下 `db`、各子行程一夾 |
+| `api-unsub-arg.test.mjs` | 8780(T-UNSUB-04 另以 `listen(0)` 取一個無人監聽之埠供離線案,其後於該埠起 broker) | `test/_tmp/api-unsub-arg/` 下 `db`、`db-late` |
+| `api-sub-arg.test.mjs` | 8781(T-SUB-06、07 另以 `listen(0)` 取一個無人監聽之埠供離線案,其後於該埠起 broker) | `test/_tmp/api-sub-arg/` 下 `db`、`db-late`、`db-snap` |
+| `api-pub-qos.test.mjs` | 8782(T-PUBQ-05 另以 `listen(0)` 取一個無人監聽之埠供離線案,其後於該埠起 broker) | `test/_tmp/api-pub-qos/` 下 `db`、`db-late` |
 
 8766-8769 為探測腳本(`./tmp/`)保留,不入測試.
 
@@ -330,13 +432,15 @@
 | 改動 | 須跑 |
 |---|---|
 | `src/WPubsubServer.mjs`(broker、持久化、關閉、驗證) | 全部(`npm test`,約 10 秒) |
-| `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部;另 `api-comu-rpc.test.mjs`(R-CLIENT-03) |
+| `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部;另 `api-comu-rpc.test.mjs`(R-CLIENT-03)、`api-pub-qos.test.mjs`(R-CLIENT-08)、`api-sub-arg.test.mjs`(R-CLIENT-07)、`api-unsub-arg.test.mjs`(R-CLIENT-06) |
 | `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs`、`api-comu.test.mjs`、`api-opt.test.mjs`、`api-comu-rpc.test.mjs`、`api-listener-isolation.test.mjs`、`api-comu-iso.test.mjs`、`api-session.test.mjs` |
 | `src/chkClientId.mjs`、`src/clientInner.mjs`(2026-12-11 新)、`src/chkByteLen.mjs`(2026-12-12 新) | 全部(`WPubsubClient` 皆經之) |
 | `test/tools/childLongTopic.mjs` | `api-topic-limit.test.mjs` |
+| `test/tools/childLongToken.mjs` | `api-token-limit.test.mjs` |
+| `test/tools/childCommon.mjs`(子行程之共用:回送位址綁定、取埠、了結、安全逾時、結果輸出;2026-12-12 ps1091 自 `childLongTopic.mjs` 抽出) | `api-topic-limit.test.mjs`、`api-token-limit.test.mjs` |
 | `src/genReportListenerError.mjs`、`test/tools/childListenerThrow.mjs` | `api-listener-isolation.test.mjs` |
 | `src/chkTopicPub.mjs`(新) | `api-comu-rpc.test.mjs`、`unit-chk-topic-pub.test.mjs` |
-| `test/tools/pubsubTestHelper.mjs`(含 `injectPersistenceDelay`、`captureBroker`、`capturePersistence`、`captureLog`) | 全部 |
+| `test/tools/pubsubTestHelper.mjs`(含 `injectPersistenceDelay`、`captureBroker`、`capturePersistence`、`captureLog`、`spyMqttConnect`) | 全部 |
 | 升級 aedes、aedes-persistence、aedes-persistence-level、mqtt | 全部,另驗 R-ARCH-04 |
 | 升級 wsemi | 全部;`maskDiagErr` 之行為改變時另對照 R-COMU-04 之限制(含憑證之各型 Error 實際送一次);`evEmit` 之行為改變時對照 R-EVENT-01~05 |
 
@@ -395,6 +499,26 @@
 
 - 結果:93 項全殺(survived 0、timeout 0、invalid 0、base-reds 0);其後超長 `funcs` 之記錄不帶主題之修正,以 `--files src/WPubsubClientComu.mjs` 重跑該檔 18 項全殺.以 `--test-files` 限 7 檔(`api-topic-limit`、`unit-chk-client-id`、`unit-chk-topic-pub`、`api-opt`、`api-comu-iso`、`api-comu-rpc`、`api-client-online`),`--test-timeout 20000 --bail`.無等價存活.
 
+#### 2026-12-12(ps1091,`opt.token` 長度上限與 `unsubscribe` 引數型別,相對提交 `508dd31` 之改動行)
+
+- 結果(最終版,32 項):killed 31、存活 1、timeout 0、invalid 0、base-reds 0.其中 4 項(`token` 讀取行之 `''`→`undefined`、`&&`→`||`、`chkByteLen(v)` 取反、`chkByteLen` 之引數 `v`→`undefined`)首跑逾時:超長 token 未被拒時,測試已因 T-TOKEN-01／04 失敗,但被測行程留有半個 CONNECT 之用戶端,約 30 秒後重連計時器拋未捕捉例外才使行程結束,恰在 `mutcheck` 預設之單一變異逾時下限 30 秒之前;以 `--rerun <前次輸出夾> --status timeout --timeout-min 150` 重跑 4/4 轉為被殺(30.8～30.9 秒).以 `--test-files` 限 6 檔(`api-token-limit`、`api-unsub-arg`、`api-opt`、`api-topic-limit`、`api-client-online`、`api-roundtrip`),`--test-timeout 20000 --bail`;基準 73 案全綠.
+- 存活 1 項為等價:`errTopicUnsub` 末行 `return ''` → `undefined`(變異編號依每次執行之位移而異,本輪為 M017;改用 wsemi `isstr`／`isestr` 前之版本為 M021,同形).依據:`errTopicUnsub` 於 `src/` 只有一個呼叫點 `let msgBad = errTopicUnsub(tp) || errTopicLong(tp)`,其後 `if (msgBad)`;`'' || x` 與 `undefined || x` 對任何 `x` 同值.可重跑:Grep `errTopicUnsub\(` 於 `src/` 須恰 2 處(定義、該呼叫);新增第二個呼叫點(例如把回傳值當字串用)時須重驗並重跑變異.
+- 經過:初版(`typeof` 判定)36 項 killed 35、等價 1(M021);外審後將 `errTopicUnsub` 改為 wsemi `isstr`／`isestr`(語意相同,變異由 36 減為 32 項),並補 T-UNSUB-04 之上線後斷言、T-UNSUB-05 之斷言收窄,依「每次改碼後重跑全部變異」重跑上列最終版.
+- 另以鏡像根植入「無效引數 reject 後仍於上線時送出」之變異(`unsubscribe` 之 `if (msgBad)` 內加 `waitOnline().then(() => client.unsubscribe(tp, () => {}))`,非 `mutcheck` 之運算子所產生):T-UNSUB-04 之上線後斷言轉紅(`Connection closed`),證明該段有鑑別力.
+
+#### 2026-12-12(ps1091b,`subscribe` 引數型別與 `qos`,相對提交 `508dd31` 之改動行,含同一工作樹內 ps1091 之改動行)
+
+- 結果(最終版,109 項):`[mutcheck] killed 105/109 survived 4 timeout 0 invalid 0 base-reds 0 time 5m13s crash-only 0 lingered 0`(外審後補測試案、改 JSDoc 註解而重跑;改前一次為 `time 4m27s`,被殺數與存活者相同).以 `--base HEAD --test-files` 限 8 檔(`api-sub-arg`、`api-unsub-arg`、`api-token-limit`、`api-opt`、`api-topic-limit`、`api-client-online`、`api-roundtrip`、`api-proto-key`),`--test-timeout 20000 --bail --timeout-min 150`;變異前後之 `src` 與該 8 檔(另含 `WPubsubClientComu.mjs`、`pubsubTestHelper.mjs`)之內容雜湊相同.
+- 存活 4 項皆為等價之 `return ''` → `undefined`:`errTopicUnsub` 之末行、`errTopicSub` 之陣列分支與物件分支之合格回傳、`errSubQos` 之合格回傳.依據:四函數於 `src/` 各只有一個呼叫點(`let msgBad = errTopicUnsub(tp) || errTopicLong(tp)`、`let msgBad = errTopicSub(tp) || errTopicLong(tp) || errSubQos(tp, qos)`),其後 `if (msgBad)`,回傳值只做真假判斷,`''` 與 `undefined` 同為假值.可重跑:Grep `errTopicUnsub\(`、`errTopicSub\(`、`errSubQos\(` 於 `src/` 各須恰 2 處(定義、呼叫);新增第二個呼叫點(例如把回傳值當字串用)時須重驗並重跑變異.變異編號依每次執行之位移而異,不引編號.
+- 另以鏡像根植入「尚未上線時 reject 之外仍排入上線後送出」之變異(`subscribe` 之 `if (msgBad)` 內加 `if (!online) { waitOnline().then(() => client.subscribe(tp, { qos: 2 }, () => {})) }`,非 `mutcheck` 之運算子所產生):T-SUB-06 轉紅(上線後之訂閱 reject `Connection closed`),其餘 7 案維持綠,證明該段有鑑別力(同 T-UNSUB-04 之作法).
+
+#### 2026-12-12(ps1091c,`publish` 之 `qos` 引數,相對提交 `508dd31` 之改動行,含同一工作樹內 ps1091、ps1091b 之改動行)
+
+- 結果(最終版,113 項):`[mutcheck] killed 109/113 survived 4 timeout 0 invalid 0 base-reds 0 time 5m55s crash-only 0 lingered 0`.以 `--base HEAD --test-files` 限 9 檔(`api-pub-qos`、`api-sub-arg`、`api-unsub-arg`、`api-token-limit`、`api-opt`、`api-topic-limit`、`api-client-online`、`api-roundtrip`、`api-proto-key`),`--test-timeout 20000 --bail --timeout-min 150`;變異前後之 `src` 8 檔與該 9 檔測試及 `test/tools/pubsubTestHelper.mjs` 之 sha256 逐檔相同.
+- `publish` 新增行(`src/WPubsubClient.mjs:472-473`)4 項全被殺:`!isQos(qos)` 取反與引數 `qos` → `undefined` 由 T-PUBQ-01 殺,`Promise.reject(…)` → `undefined` 與其訊息 → `undefined` 由 T-PUBQ-02 殺.
+- 存活 4 項同 ps1091b,皆為等價之 `return ''` → `undefined`(`errTopicUnsub` 末行、`errTopicSub` 之陣列與物件分支、`errSubQos`),依據相同(各函數於 `src/` 只有一個呼叫點、回傳值只做 `if (msgBad)` 之真假判斷);本輪新增之 `publish` 不呼叫 `errSubQos`,而直接用 `isQos`,不增加呼叫點.可重跑:Grep `errTopicUnsub\(`、`errTopicSub\(`、`errSubQos\(` 於 `src/` 各須恰 2 處.
+- 另以鏡像根植入 4 種非 `mutcheck` 運算子所產生之變異(`tmp` 下複本,不動套件根;產生腳本逐字改寫 `publish` 之 `isQos` 區塊):A 檢查移到 `await waitOnline()` 之後 → T-PUBQ-05 轉紅(37 passing / 1 failing,最終版 38 案);B 檢查移到 `JSON.stringify` 之後 → T-PUBQ-04、05 轉紅(36 / 2);C 無效時 reject 之外以 qos 2 多送一筆 → 37 案轉紅(僅 T-PUBQ-01 綠);D 無效時先以給定之 `qos` 呼叫 `client.publish` 再 reject → 18 案轉紅(20 passing),存活者皆為 mqtt.js 本就以原生 `TypeError` 拒絕而不送出之形式(`'x'`、`'3'`、`3`、`{}` 等,與正確實作無法區分,等價);補 QoS 2 收尾前之 36 案版 D 為 14 案轉紅、`'2'`／`[2]`(以 QoS 2 送出者)存活,補後轉紅(缺口之原因:aedes 對 QoS 2 先 `incomingStorePacket` 持久化、完成後才 `broker.publish`〔`node_modules/aedes/lib/handlers/publish.js:79-84`〕,其 `publish` 事件可晚於其後之 QoS 1 往返〔aedes 並行處理同一段 socket 資料內之封包〕;`reject()` 因此於 `intact` 後再發一筆 QoS 2 之有效發布並等其完成才數筆數).
+
 ## 三、破壞性變更紀錄
 
 - 2026-11-09:改用 aedes 1.2.0(原 0.51.3;0.x 無安全公告回補,見 `sgud/exp/experience.md`).對外 API 無簽名變更;須 Node.js ≥ 20(UMD 載入 ESM-only 之 aedes 另須 ≥ 20.19 / 22.12);`clear()` 現在亦關閉資料庫;broker 啟動失敗改發 `broker-error`.詳見 `README.md`〈Upgrade notes〉.
@@ -403,3 +527,6 @@
 - 2026-12-09(1.0.97 之後,排程第 1024 項第 1 批):事件監聽器彼此隔離,監聽器拋錯或其 Promise 被 reject 不再成 uncaughtException／unhandledRejection、不再中止其後之監聽器(`procFun` 之同步拋錯仍中止其後者);用戶端以 `error` 事件交出原值、伺服端以 `evEmit` 預設通報,皆無監聽者時只印安全摘要;`procFun` 之 async 拒絕改回覆錯誤、已回覆後再拋錯以先前回覆為準、拋出值另於服務端通報.詳見 `README.md`〈Breaking changes (event listeners)〉與 R-EVENT-01~05.
 - 2026-12-11(1.0.100 之後,排程第 927 項 ps927b):服務調用之協定改變且**無相容層**(提供者與呼叫端須同版):呼叫端不再訂閱請求 topic,改訂閱 `wpubsub/res/<clientId>`,請求帶 `replyTo`,提供者只回覆至有效之 `replyTo`(無效者不執行、記錄 `invalid replyTo`);`serviceName` 不得以 `wpubsub/` 開頭(建構拋錯、`reqServiceFunc` reject);`opt.clientId` 改嚴格(給了而非非空字串或含 `+`／`#`／`/` 即拒絕建構;原改用自動產生);未給 clientId 者改 clean session(短暫斷線不補收;原持久 session 而結束後成死 session);無 session 之重連使斷線前之等待者 reject `'connection lost'`(原等至逾時);舊 storage 內之 session 不清理(建議升版時清空 storage).另新增 server `opt.host`(給了而無效即拒絕建構),`server-listen` 事件另帶 `address`.詳見 `README.md`〈Breaking changes (service call isolation and sessions)〉與 R-COMU-08、R-SESS-01、R-OPT-02、R-OPT-06.
 - 2026-12-12(1.0.101 之後,排程第 1082 項 ps1082):`subscribe`、`unsubscribe` 任一主題逾 65535 位元組即 reject 固定字串(原回原生 `TypeError`、連線卡死、行程於斷線時結束),引數改取呼叫當下之副本;`opt.clientId` 逾 65523 位元組即拒絕建構(原 `WPubsubClient` 接受 65524~65535 者可用於一般發布訂閱);`funcs` 組出之超長請求 topic 不訂閱並記錄(原使行程結束).詳見 `README.md`〈Breaking changes (length limits, versions after 1.0.101)〉與 R-CLIENT-04、R-OPT-02.
+- 2026-12-12(1.0.102 之後,排程第 1091 項 ps1091):`opt.token` 之 UTF-8 逾 65535 位元組即拒絕建構(同步拋 `invalid opt.token: must be a string of at most 65535 bytes`,不含值;原建構拋原生 `TypeError`、其後約 30 秒因重連計時器再編碼 CONNECT 而使行程結束),非字串之 `token` 之拒絕訊息同步改為此新訊息(原 `invalid opt.token: must be a string`);`unsubscribe` 引數改只收非空字串或非空字串之陣列,其他型別(含 `{ 主題: { qos } }` 物件)、空字串、陣列之無效項即 reject 固定訊息、不送出(原物件形式使連線中斷:該呼叫 reject `Connection closed` 且隨後重連、訂閱未取消).詳見 `README.md`〈Breaking changes (token length, subscribe, unsubscribe and publish arguments, versions after 1.0.102)〉(2026-12-12 ps1091c 由 `token length, subscribe and unsubscribe arguments` 改名,加入 `publish` 之 `qos`)與 R-CLIENT-05、R-CLIENT-06、R-OPT-02.
+- 2026-12-12(1.0.102 之後,排程第 1091b 項 ps1091b,與上一項同版本):`subscribe` 之引數改只收非空字串、非空字串之陣列與 `{ 主題: { qos } }` 之一般物件(各主題之值須為一般物件且其 `qos` 為 0、1、2),第 2 引數 `qos` 於字串與陣列形式須為 0、1、2;其他(空字串、包裝字串、類陣列物件、陣列之無效項、物件之空鍵或無效之值、`null`、`undefined`、`Date`、`Map`、`Set`、類別實例等)於等待上線前 reject 固定訊息、不送出、連線不中斷(原 `''`、包裝字串、類陣列物件、含 `''` 之陣列、物件之空鍵或無效之值使連線被中斷且因 session 重送訂閱而反覆重連,`null` 與陣列之非字串項為原生 `TypeError`,其餘為 `Invalid topic empty_topic_list`).**修前可用而改拒絕者**:`qos` 為 `3`、`-1`、`1.5`、`NaN`(原靜默以 QoS 0 訂閱)、物件形式某項之值為 `null` 或 `undefined`(原改用第 2 引數為 `qos`)、類別實例形式之主題物件;`[]`、`{}`、僅有 `resubscribe` 之物件維持 mqtt.js 之 `Error('Invalid topic empty_topic_list')`.`subscribe` 之引數亦取呼叫當下之副本,各主題之選項物件亦複製一層.有效輸入之行為與協定不變.詳見 `README.md` 同節與 R-CLIENT-07.
+- 2026-12-12(1.0.102 之後,排程第 1091c 項 ps1091c,與上兩項同版本):`publish` 之第 3 引數 `qos` 改只收 0、1、2(未給或 `undefined` 為 2),其餘於等待上線前 reject `invalid qos: must be one of 0, 1, 2`、不送出、連線不中斷(原 `3`、`-1`、`1.5`、`true`、`{}`、函數、`'x'`、`'3'` 等為原生 `TypeError`;`null`、`''`、`NaN`、`false`、`0n`、`'1'`、`'2'`、`[1]`、`[2]`、`new Number(1)`、`new Number(2)`、`1n`、`2n` 靜默 resolve 並照常送出;`'0'`、`[0]`、`new Number(0)` 靜默 resolve 但封包畸形而未送達).**修前可用而改拒絕者**:後二類.有效輸入之行為與協定不變.詳見 `README.md` 同節與 R-CLIENT-08.
