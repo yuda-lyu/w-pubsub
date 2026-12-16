@@ -77,7 +77,7 @@
 - 維持之行為(不得改變):`tokens` 未給、`undefined`、`null`、`[]` 皆允許所有連線;建構時白名單為空者其後呼叫端改寫該陣列亦不影響.
 - 2026-12-04 收嚴:建構時非空者其後清空該陣列仍須驗證(修前 `tokens.length = 0` 即全部放行;外審指出,實測屬實).
 - 訊息(固定詞彙、不帶值):`invalid opt: must be a readable object`、`invalid opt.tokens: must be an array of non-empty strings`、`invalid opt.tokens[i]: must be a non-empty string`、`invalid opt.tokens[i]: must be a readable value`(存取器元素)、`invalid opt.tokens: must be a readable array`(`length` 不可信)、`invalid opt.storage: must be a non-empty string`.
-- 盤點:Grep `get\(opt` 於 `src/`(須 0);Grep `rd\.strict\(` 於 `src/`(server 3 處:`host`、`storage`、`tokens`;client 3 處:`url`、`token`、`clientId`;2026-12-11 起);Grep `rd\.strictInt\(` 於 `src/`(須 2:兩處 `port`);Grep `getOptReader\(` 於 `src/`(須 4:server 1、client 1、`WPubsubClientComu` 2(建構與每次呼叫)).
+- 盤點:Grep `get\(opt` 於 `src/`(須 0);Grep `rd\.strict\(` 於 `src/`(server 3 處:`host`、`storage`、`tokens`;client 4 處:`url`、`token`、`clientId`、`handleMessage`〔2026-12-16 起〕;2026-12-11 起);Grep `rd\.strictInt\(` 於 `src/`(須 2:兩處 `port`);Grep `getOptReader\(` 於 `src/`(須 4:server 1、client 1、`WPubsubClientComu` 2(建構與每次呼叫)).
 - 站點:`src/WPubsubServer.mjs` `copyTokens`、`getOptReader`/`rd.strict` 段、`authenticate`.
 - 測試:`test/api-opt.test.mjs` R-OPT-01a(21 種無效 `tokens`,含不拋錯之存取器元素〔斷言呼叫 0 次〕)、01b(opt 非一般物件、`tokens` 存取器拋錯)、01c(未給/`undefined`/`null`/`[]` 放行)、01d(白名單)、01e(建構時 `[]` 其後改寫)、01f(建構時非空、其後清空)、02a(`storage`);無效案另斷言不開啟資料庫(攔 `Level.prototype.open`)、不監聽.
 
@@ -93,6 +93,8 @@
 | client | `port` | `rd.strictInt` `use:'port'` | 拒絕建構 | 決定憑證送往何處(主控裁示;已套) |
 | client | `clientId` | `rd.strict`＋`chkClientId`(非空字串、不含 `+`／`#`／`/`、UTF-8 ≤ 65523 位元組) | 拒絕建構(`invalid opt.clientId: must be a non-empty string without +, # or / of at most 65523 bytes`);未給／`undefined`／`null` 自動產生 `cl-<id>` | 已套(2026-12-11 ps927b,主控裁示 R5a;長度上限 2026-12-12 ps1082,理由見 R-CLIENT-04):clientId 決定收件 topic `wpubsub/res/<clientId>`(R-COMU-08)與持久 session(R-SESS-01),寬鬆讀取會靜默改用隨機 id 而失去離線補收;修前為 `rd` 寬鬆讀取、無效者自動產生 |
 | server | `host` | `rd.strict`,非空字串 | 拒絕建構(`invalid opt.host: must be a non-empty string`) | 已套(R-OPT-06):決定服務開在何處;未給／`undefined`／`null` 監聽全部介面 |
+| client | `handleMessage` | `rd.strict`,函數(`isfun`;次於 `url`、`port`、`token`、`clientId`) | 拒絕建構(`invalid opt.handleMessage: must be a function`;給了而未給 `clientId` 者 `invalid opt.handleMessage: must be used with opt.clientId`) | 已套(2026-12-16,R-HANDLE-01):決定確認時點,寬鬆讀取(無效改「收到即確認」)使訊息於處理中靜默遺失 |
+| `WPubsubClientComu` | `handleMessage` | `rd.status(...) !== 'absent'`(先於建立 `WPubsubClient`) | 給了即拒絕建構(`invalid opt.handleMessage: must not be given to WPubsubClientComu`;含函數與讀取拋錯) | 已套(2026-12-16,R-HANDLE-01) |
 | client | `timeReconnect` | `rd.int` 1~2147483647 | 改 2000 | 刻意不套:只影響重連間隔(超過上限者 Node 以 1 ms 重連,故設上限) |
 | server、client | `debug`、`funLog` | `getOptReader` 內建 | 視為未給 | 警告出口,固定詞彙不帶值;server 無寬鬆鍵故無警告 |
 | `WPubsubClientComu` | `opt` 整份原樣交給 `WPubsubClient`,另以 `getOptReader` 讀 `timeout`、`token` | `rd.int`(timeout,預設 300000)、`rd`(token,字串) | timeout 無效改預設;token 已由 `WPubsubClient` 嚴格讀取 | `timeout` 為執行參數(K3);`token` 供拒絕值遮罩 |
@@ -321,6 +323,51 @@
 - 測試:`test/api-pub-qos.test.mjs`(埠 8782)T-PUBQ-01(`qos` 為 0、1、2、`-0`、省略、`undefined` 照常發布,server 端收到之 `qos` 依序為 0、1、2、0、2、2,訂閱者收到,每則只一筆)、T-PUBQ-02[形式](33 種無效值各一案:reject 固定訊息、不同步拋出、其後 `connect`／`close`／`offline` 計數為 1／0／0、server 無 `client-out`、server 端自此 client 新增之 PUBLISH 只有其後之兩筆有效發布〔一筆 QoS 1 確認連線完好、一筆 QoS 2 為收尾——aedes 並行處理同一段 socket 資料內之封包,QoS 2 須先持久化,其 `publish` 事件可晚於其後之 QoS 1,收尾之 QoS 2 發布完成〔PUBCOMP〕後才數筆數,使以 QoS 2 誤送出之錯誤實作〔`'2'`、`[2]`、`new Number(2)`、`2n`〕亦被抓到〕)、03(讀取即拋錯之值同 reject)、04(topic 之檢查先於 `qos`:7 種無效 topic × `qos` 為 3 與 `null` 皆報 topic;`qos` 之檢查先於 msg 之處理:循環參考之 msg 配無效 `qos` 報 `qos`、配有效 `qos` 維持原生 `TypeError`)、05(尚未上線即 reject 不等待,topic 與 `qos` 皆無效報 topic;其後於同一埠起 broker 使之上線,server 只收到上線後之有效發布)、06(被拒後同一 client 之有效發布 0、1、2、省略各 3 輪與訂閱照常且順序不變).
 - 殘餘(未修):`msg` 之處理不檢查——循環參考、`BigInt` 等 `JSON.stringify` 拋錯者於 `qos` 有效時仍以原生 `TypeError` reject(尚未上線時先等待上線),連線不中斷,不送出;`msg` 為 `undefined` 時 payload 為 `{}`(`msg` 欄位被 JSON 略去,接收端得 `''`).
 
+### R-HANDLE-01 `opt.handleMessage`:處理函數了結且成功後才向 broker 確認(2026-12-16 新增,排程第 1282 項)
+
+- 規則(需求:使用端把訊息處理完〔如寫入收件匣〕才確認,處理中當掉、斷線或處理失敗者由 broker 重送):
+  1. 讀取見 R-OPT-02.未給、`undefined`、`null` 時不掛任何覆寫,收訊與確認時點(收到即確認)與前版相同.
+  2. 給了才覆寫 mqtt.js 兩處掛點:`client.handleMessage`(呼叫處理函數,回呼後才確認)與 `client.options.customHandleAcks`(該封包須跳過者,於送 PUBREC、派發 `message` 前以錯誤回呼).依賴 mqtt 5.17.0:`handlers/publish.js`(QoS 1:`customHandleAcks` → `message` → `handleMessage` → PUBACK;QoS 2:`customHandleAcks` → 記入 `incomingStore` → PUBREC;QoS 0:`message` → `handleMessage`)、`handlers/pubrel.js`(`message` → `handleMessage` → 刪記錄、PUBCOMP)、`client.js` 之封包佇列(前一封包回呼後才取下一個).升級 mqtt 時須跑本規則之測試.
+  3. 引數與同一則 `message` 事件之值相同:`message` 監聽器以 `WeakMap`(封包 → `{ topic, message }`)記下,`handleMessage` 取用;取不到(該則被跳過)即回呼跳過標記.
+  4. 回呼 mqtt.js 至多一次:成功且未 `clear()` 送確認;失敗或 `clear()` 後不確認、續處理下一封包(跳過標記 `errSkip` 以同一參照辨識,不對外派 `error`).失敗值經 `genReportListenerError`(R-EVENT-03)交出.
+  5. 「呼叫開始時之連線仍是目前之連線」以呼叫開始時取得之 `client.stream` 比對(重連即換新物件).只有同一 stream、未 `clear()`、未銷毀之 QoS 1/2 失敗才排定斷線;QoS 0 只通報.
+  6. 斷線時機(`planDrop`):**不立即**斷開.立即斷開時 broker 依原順序重送,恆失敗之則排在前面者,其後各則每次都隨連線被捨棄而永不處理(實測,T-HM-10 之 m1／m2 恆失敗案於立即斷線版紅).作法:該連線之處理函數了結後 200 ms 內沒有下一次呼叫即斷(`done()` 可能於 `callback` 內同步交付下一封包,已有呼叫進行中者不排定);持續收訊時自失敗起 `max(1000, 5×timeReconnect)` ms(上限 2147483647)後,於目前呼叫了結時(當下無呼叫者立即)**停止交付本連線其後之 QoS 1/2**(`endDrop`),200 ms 後才斷開——PUBACK 由 mqtt-packet 以 `cork`、次一輪 `uncork` 寫出,於 `callback` 之後同步 `destroy()` 會丟掉已成功者之確認(T-HM-17 於修前版紅);`close`、`clear()` 撤銷.
+  10. 確認只送給「**目前連線已交付而尚未確認**」之同一則(`wmIds`:stream → messageId → 封包;同一則＝qos、topic、payload 皆同),且每一則至多一次;其他情形(連線已斷含尚未重連、目前連線尚未交付該則、已確認)一律不送,由 broker 重送後之呼叫確認.理由:前次(舊連線)呼叫其後成功時,mqtt.js 把確認送到目前連線而 broker 只認 messageId——(a) 同一 id 可能已用於另一則(aedes 1.2.0 每連線由隨機起點編號),確認即把未處理成功之訊息刪掉(T-HM-14 實測遺失);(b) 同一則送兩次確認,第二次同樣可能刪掉沿用該 id 之另一則;(c) 重連瞬間送出之確認可能正值 aedes 改寫重送紀錄(`aedes-persistence-level` 之 `#updateWithBrokerData` 先刪 by-id 鍵再寫)而被忽略.重送之呼叫正在處理中者,前次之成功仍確認之(處理時間逾連線存續者不致一再重送).
+  7. 跳過(`isSkip`):`clear()` 後收到者,以及 stream 已銷毀或待斷(已達上限)而仍在佇列之 QoS 1/2(確認送不出或不再交付,重連後重送).QoS 0 佇列者仍處理(無重送,跳過即遺失).
+  8. `clear()`:設旗標、撤銷待斷後 `end(false)`;處理中者以 microtask 放行(不確認),因 mqtt.js 之 `end()` 須等在途之本端發布完成,且佇列有積壓時 stream 暫停而 `close` 不發(不放行時 `clear()` 須待處理函數了結或永不返回,實測).
+  9. `WPubsubClientComu` 不收(理由:服務調用之請求與回應亦經同一用戶端).
+- 限制(README 已載):處理函數未了結前同一連線之任何封包(含本端 `publish`／`subscribe`／`unsubscribe` 之確認)皆不處理,於其中等待 QoS 1/2 發布或訂閱者要待 keepalive 逾時斷線後才解開,且本則會再處理一次;keepalive 之 PINGRESP 亦排在佇列中(mqtt 5.17.0 只於處理 PUBACK／PUBREC／PUBCOMP／SUBACK／UNSUBACK／PUBREL／AUTH／PINGRESP 時重排 keepalive,送出與收到 PUBLISH 皆不重排),預設 60 秒下單次呼叫逾約 30 秒即可能逾時(至遲約 90 秒),佇列中排在前面之訊息累計處理逾約 30 秒者亦同;重連後重送,不遺失、部分呼叫重複(2026-12-17 注入 keepalive 4 秒實測:單次呼叫於開始後 2.5 秒〔收訊時距上一個 broker 封包 3.5 秒〕與 5.9 秒〔距 0.1 秒〕逾時;40 則各 300 ms 之積壓逾時 2 次、呼叫 42 次、無遺失);QoS 2 於 PUBREC 後訊息只在本行程記憶體,行程結束即遺失,需跨行程者訂閱 `qos` 1;不設處理逾時與 keepalive 之 opt.
+- 盤點:Grep `client\.handleMessage =` 於 `src/`(須 1);Grep `client\.options\.customHandleAcks` 於 `src/`(須 2:取原值、覆寫);Grep `stream\.destroy\(` 於 `src/`(須 1:`runDrop`);Grep `planDrop\(` 於 `src/`(須 1,呼叫點於失敗分支);Grep `rd\.status\('handleMessage'\)` 於 `src/WPubsubClientComu.mjs`(須 1);Grep `callback\(bSend` 於 `src/`(須 1:唯一送確認之處).
+- 站點:`src/WPubsubClient.mjs`(讀取段;收訊段 `isSkip`、`wmMsg`、`wmIds`、`drop`、`client.handleMessage`;`message`、`close`、`clear`)、`src/WPubsubClientComu.mjs`(建構段).
+- 測試:`test/api-handle-msg.test.mjs`(真 broker;判定法:「已確認」以 broker 之 `ack` 事件,「未確認」以同 `clientId` 再連之重送或持久化之排隊數;以事件與閘門同步):
+
+| 案 | 規格條號 | 內容 |
+|---|---|---|
+| T-HM-01、02 | H-01、H-02 | 型別與存取器拋錯即拒絕且不連線;未給／`null` 通過;檢查順序 |
+| T-HM-03 | H-03 | 未給者收到即確認(async `message` 監聽器未完成亦然) |
+| T-HM-04 | H-04 | 各型訊息與非 JSON 之值與 `message` 事件相同,事件在前 |
+| T-HM-05 | H-05 | QoS 1、2 各一:處理中其後封包(含 SUBACK)不處理 |
+| T-HM-06 | H-06 | 處理中 `clear()` 後再連重送(Promise 與 thenable);各種成功回傳皆確認不重送 |
+| T-HM-07 | H-07 | 同步拋錯、拒絕、async、thenable:原值交 `error`、`offline`／`close`／`reconnect`／`connect`、重送;無監聽者之診斷輸出不含訊息;非 Error 值 |
+| T-HM-08 | H-06、H-07 | QoS 2:同行程重試;處理中／失敗後 `clear()` 者新用戶端不重送(限制) |
+| T-HM-09 | H-07 | QoS 0 只通報、不重連 |
+| T-HM-10 | H-07 | 首次失敗與恆失敗(第 1、2 則)時其餘仍處理且確認;持續收訊時仍重送失敗之則 |
+| T-HM-11 | H-08 | broker 同 storage 重啟:再呼叫;前次成功或失敗皆不使新連線斷開 |
+| T-HM-12 | H-09 | 處理中 `clear()`:不等處理函數、含在途發布與大量積壓;其後不派發、不呼叫;積壓者不遺失;`message` 監聽器內 `clear()`(含同時有在途之本端發布);佇列中之 QoS 0 於 `clear()` 後亦不呼叫 |
+| T-HM-13 | H-10 | `WPubsubClientComu` 拒收 |
+| T-HM-14 | H-07、H-08 | 前次(舊連線)呼叫之其後成功:不確認沿用同一 messageId 之另一則;重送之同一則處理中者仍確認且只一次;重送尚未交付、連線剛斷、尚未重連時不送 |
+| T-HM-15 | H-07、H-08 | 處理中連線中斷而重連前:佇列中 QoS 1/2 不交處理函數(重送後才交),QoS 0 仍交 |
+| T-HM-16 | H-07 | 失敗後之斷線計時值(以攔截本檔所建之計時器驗):200 ms;`max(1000, 5×timeReconnect)` 且不逾 2147483647 |
+| T-HM-17 | H-07 | 持續收訊:下一次呼叫處理中不因 200 ms 到期而斷;上限到達後於目前呼叫了結時停止交付其後 QoS 1,稍後斷開,已成功者之確認送達 |
+| T-HM-18 | H-07 | 失敗後佇列已空、其後才到之訊息處理中:200 ms 與上限到期皆不斷開,了結且確認送達後才斷開 |
+| T-HM-19 | H-07 | 上限到達時無呼叫進行:即停止交付其後之 QoS 1,稍後斷開 |
+| T-HM-20 | H-08、H-09 | 連線結束或 `clear()` 即撤銷待斷之計時 |
+| T-HM-21 | H-07、H-08 | 連線中斷時仍在佇列之 PUBREL(QoS 2)不回 PUBCOMP,重連後重送才交處理函數 |
+| T-HM-22 | H-07、H-08 | 曾失敗之 QoS 2 訊息,其 PUBREL 排在已銷毀之連線上者不再交處理函數 |
+| T-HM-23 | H-07、H-08 | 重送之呼叫失敗而同一連線其後又交付他則,前次(舊連線)呼叫之成功仍確認原則 |
+
+- 刻意不測:keepalive 逾時(H-08 之一支):本套件未開放 keepalive,預設 60 秒,實測須逾 30～90 秒;以前置實測(keepalive 2 秒,逾時斷線、重連後本則再呼叫)與上列注入 keepalive 4 秒之實測為證,重送與確認之機制同 T-HM-11.worker 版(H-11)不入測試,以試建實測(函數無法結構化複製).
+
 ### R-LOG-01 console 之輸出不含連線憑證
 
 - 規則:`src/` 之 `console.log` 不得輸出 `opt.token`、含帳密之 `opt.url` 或連線 options.現有站點(判定:皆不輸出,故未套遮罩):`WPubsubClientComu.mjs:293`(輸出不可序列化之固定詞彙與本地 func 名,非線上傳入之 func)、`:325`(subscribe 錯誤:本端 func 組出之 topic 與錯誤,超長之 topic 不帶入;mqtt 之 Error 不帶連線 options)、`:335`、`:511`、`:520`(內部處理之錯誤;`invalid mode` 已不帶值)、`:438`(回應發布失敗);`WPubsubClient.mjs:417`、`WPubsubServer.mjs:323`(訊息解析錯誤).監聽器出錯之診斷輸出(R-EVENT-03、04)不經此類 `console.log`:由 wsemi `getDiag` 只輸出固定 label 與 `{ errType, errCode }`.範圍外:以環境變數 `DEBUG` 開啟第三方 `mqtt`/`mqtt-packet` 之除錯輸出時會含 token(其函式庫行為).`url` 帶帳密者已於建構時拒絕(R-OPT-04).
@@ -399,6 +446,7 @@
 | T-OPT-CID-01/02、T-HOST-01~04、T-COMU-SVC-01a | 見 R-OPT-02(`clientId` 嚴格讀取)、R-OPT-06(`opt.host`)、R-COMU-08(建構之保留前綴) | `test/api-opt.test.mjs` |
 | T-COMU-ISO-01~03、T-COMU-REPLY-01、T-COMU-SVC-01b、T-COMU-INBOX-01 | 見 R-COMU-08(呼叫端互不可見、訂閱分離、信任邊界之記錄、`replyTo` 驗證、`reqServiceFunc` 之保留前綴、`clientId` 長度上限與收件 topic) | `test/api-comu-iso.test.mjs` |
 | T-SESS-01~08 | 見 R-SESS-01(clean session、死 session 不排隊、持久 session 只留收件 topic、不補收、`'connection lost'`、有給 clientId 而 broker 遺失 session、未給 clientId 之提供者為 clean)、R-COMU-08(T-SESS-06:收件 topic 之訂閱被拒後重試) | `test/api-session.test.mjs` |
+| T-HM-01~23 | 見 R-HANDLE-01(`opt.handleMessage`:讀取與型別、依序處理、成功才確認、失敗重連重送、`clear()`、`WPubsubClientComu` 拒收、舊呼叫之確認) | `test/api-handle-msg.test.mjs` |
 | (既有)事件序列 | server/client 事件之整體序列(`pubsub.test.mjs`)與服務調用(`pubsub_comu.test.mjs`);各含一個「broker 啟動延遲 3500 ms(持久化 setup 注入延遲)」之負載模擬變體,事件序列須不變 | `test/pubsub.test.mjs`、`test/pubsub_comu.test.mjs` |
 
 ### 埠與資料夾分配(固定,≥ 8000,各測試檔不同)
@@ -424,6 +472,7 @@
 | `api-unsub-arg.test.mjs` | 8780(T-UNSUB-04 另以 `listen(0)` 取一個無人監聽之埠供離線案,其後於該埠起 broker) | `test/_tmp/api-unsub-arg/` 下 `db`、`db-late` |
 | `api-sub-arg.test.mjs` | 8781(T-SUB-06、07 另以 `listen(0)` 取一個無人監聽之埠供離線案,其後於該埠起 broker) | `test/_tmp/api-sub-arg/` 下 `db`、`db-late`、`db-snap` |
 | `api-pub-qos.test.mjs` | 8782(T-PUBQ-05 另以 `listen(0)` 取一個無人監聽之埠供離線案,其後於該埠起 broker) | `test/_tmp/api-pub-qos/` 下 `db`、`db-late` |
+| `api-handle-msg.test.mjs` | 8783(各案依序起 server;T-HM-11 以同 storage 重啟) | `test/_tmp/api-handle-msg/` 下各案一夾 |
 
 8766-8769 為探測腳本(`./tmp/`)保留,不入測試.
 
@@ -432,8 +481,8 @@
 | 改動 | 須跑 |
 |---|---|
 | `src/WPubsubServer.mjs`(broker、持久化、關閉、驗證) | 全部(`npm test`,約 10 秒) |
-| `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部;另 `api-comu-rpc.test.mjs`(R-CLIENT-03)、`api-pub-qos.test.mjs`(R-CLIENT-08)、`api-sub-arg.test.mjs`(R-CLIENT-07)、`api-unsub-arg.test.mjs`(R-CLIENT-06) |
-| `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs`、`api-comu.test.mjs`、`api-opt.test.mjs`、`api-comu-rpc.test.mjs`、`api-listener-isolation.test.mjs`、`api-comu-iso.test.mjs`、`api-session.test.mjs` |
+| `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部;另 `api-comu-rpc.test.mjs`(R-CLIENT-03)、`api-pub-qos.test.mjs`(R-CLIENT-08)、`api-sub-arg.test.mjs`(R-CLIENT-07)、`api-unsub-arg.test.mjs`(R-CLIENT-06)、`api-handle-msg.test.mjs`(R-HANDLE-01) |
+| `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs`、`api-comu.test.mjs`、`api-opt.test.mjs`、`api-comu-rpc.test.mjs`、`api-listener-isolation.test.mjs`、`api-comu-iso.test.mjs`、`api-session.test.mjs`、`api-handle-msg.test.mjs`(T-HM-13) |
 | `src/chkClientId.mjs`、`src/clientInner.mjs`(2026-12-11 新)、`src/chkByteLen.mjs`(2026-12-12 新) | 全部(`WPubsubClient` 皆經之) |
 | `test/tools/childLongTopic.mjs` | `api-topic-limit.test.mjs` |
 | `test/tools/childLongToken.mjs` | `api-token-limit.test.mjs` |
@@ -518,6 +567,23 @@
 - `publish` 新增行(`src/WPubsubClient.mjs:472-473`)4 項全被殺:`!isQos(qos)` 取反與引數 `qos` → `undefined` 由 T-PUBQ-01 殺,`Promise.reject(…)` → `undefined` 與其訊息 → `undefined` 由 T-PUBQ-02 殺.
 - 存活 4 項同 ps1091b,皆為等價之 `return ''` → `undefined`(`errTopicUnsub` 末行、`errTopicSub` 之陣列與物件分支、`errSubQos`),依據相同(各函數於 `src/` 只有一個呼叫點、回傳值只做 `if (msgBad)` 之真假判斷);本輪新增之 `publish` 不呼叫 `errSubQos`,而直接用 `isQos`,不增加呼叫點.可重跑:Grep `errTopicUnsub\(`、`errTopicSub\(`、`errSubQos\(` 於 `src/` 各須恰 2 處.
 - 另以鏡像根植入 4 種非 `mutcheck` 運算子所產生之變異(`tmp` 下複本,不動套件根;產生腳本逐字改寫 `publish` 之 `isQos` 區塊):A 檢查移到 `await waitOnline()` 之後 → T-PUBQ-05 轉紅(37 passing / 1 failing,最終版 38 案);B 檢查移到 `JSON.stringify` 之後 → T-PUBQ-04、05 轉紅(36 / 2);C 無效時 reject 之外以 qos 2 多送一筆 → 37 案轉紅(僅 T-PUBQ-01 綠);D 無效時先以給定之 `qos` 呼叫 `client.publish` 再 reject → 18 案轉紅(20 passing),存活者皆為 mqtt.js 本就以原生 `TypeError` 拒絕而不送出之形式(`'x'`、`'3'`、`3`、`{}` 等,與正確實作無法區分,等價);補 QoS 2 收尾前之 36 案版 D 為 14 案轉紅、`'2'`／`[2]`(以 QoS 2 送出者)存活,補後轉紅(缺口之原因:aedes 對 QoS 2 先 `incomingStorePacket` 持久化、完成後才 `broker.publish`〔`node_modules/aedes/lib/handlers/publish.js:79-84`〕,其 `publish` 事件可晚於其後之 QoS 1 往返〔aedes 並行處理同一段 socket 資料內之封包〕;`reject()` 因此於 `intact` 後再發一筆 QoS 2 之有效發布並等其完成才數筆數).
+
+#### 2026-12-17(ps1282,`opt.handleMessage`,相對提交 `12dd0da` 之改動行)
+
+- 首輪(首版測試):223 項 killed 178、存活 45.存活者帶出 2 個斷線時機缺陷(下一次呼叫處理中即斷線;回呼後同步 `destroy()` 丟掉確認),修正後補 T-HM-15～23;定稿之 `src` 以 `--at` 限改過之行與首輪存活者所在行重跑(`killed 110/117 survived 7 timeout 0 invalid 0 base-reds 0`,7 筆皆下表之等價),另對 `wmMsg.delete`、`wmIds.get` 兩行(`killed 3/3`)與 `WPubsubClientComu` 之讀取器行(測試檔 `api-comu-rpc.test.mjs`,`killed 2/2`)補跑.
+- **等價**(皆可重現):
+
+| 位置 | 變異 | 為何等價 |
+|---|---|---|
+| `src/WPubsubClient.mjs` 之 `errSkip` | 訊息字串 → `undefined` | 只以同一參照比較,訊息無讀取處 |
+| `runDrop` | 刪 `cancelDrop()` | 其下 `destroy()` 必發 `close`,`close` 監聽器呼叫 `cancelDrop()` |
+| `planDrop` 之 `drop` 初值 | 刪 `due: false`、`ending: false`、`tQuiet: null`、`tMax: null` | `undefined` 與 `false` 之真假判斷同;`clearTimeout(undefined)` 與 `null` 同 |
+| `customHandleAcks` 覆寫 | `ackOrigin` 之前 3 引數 → `undefined` | mqtt 5.17.0 之預設只用第 4 引數,本套件不開放該選項 |
+| `wmIds` 之記錄、確認判定 | `qos > 0` → `>= 0`、`> -1` | QoS 0 無 `messageId`,`wmIds` 只於 `qos > 0` 時讀取;QoS 0 之回呼忽略引數 |
+| `finish(false)` | → `finish(undefined)` | `bAck` 只用於真假判斷 |
+| `finish` 內重排靜止計時前之 `clearTimeout(drop.tQuiet)` | 刪除、引數 → `undefined` | 到達該行時計時器必未在走:本呼叫開始時已以同一條件撤銷,或待斷為本呼叫之失敗分支剛排定(`tQuiet` 為 `null`);同一連線上依序處理,無他呼叫可於其間重排 |
+
+- 升級 mqtt 時須重驗上表第 4、5 列(依其 `client.js` 之預設 `customHandleAcks` 與 `nextTickWork`).
 
 ## 三、破壞性變更紀錄
 

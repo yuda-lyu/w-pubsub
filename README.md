@@ -15,6 +15,7 @@ MQTT之發布訂閱伺服端、用戶端與服務調用套件
 - 適用:多個 Node.js 行程或主機以主題收發訊息,並自架 MQTT broker
 - 適用:需以 token 驗證連線、離線訊息補收之訊息傳遞(用戶端重啟後要補收,須固定 `clientId` 並用 QoS 1 或 2;未給 `clientId` 者為 clean session,不補收)
 - 適用:以發布訂閱做跨行程之服務調用(`WPubsubClientComu`;呼叫端只收自己之回應,收不到其他呼叫端之請求與回應)
+- 適用:訊息處理完(如寫入收件匣)才向 broker 確認,處理中當掉、斷線或失敗者由 broker 重送(`WPubsubClient` 之 `opt.handleMessage`;須固定 `clientId`,訂閱用 `qos` 1,見下)
 - 不適用:瀏覽器直接連線本伺服端(伺服端只開 TCP,無 WebSocket);瀏覽器與後端之通訊請改用 `w-converws` 或 `w-comor-mqtt`(兩者各有自己之伺服端)
 - 不適用:要求訊息依序送達
 - 不適用:需防持 token 者讀取資料:持 token 者仍可明確訂閱讀取任何主題,含收件 topic(`wpubsub/res/<clientId>`);需防持 token 者時須待授權
@@ -25,7 +26,7 @@ MQTT之發布訂閱伺服端、用戶端與服務調用套件
 | 名稱 | 參數 | 說明 |
 | --- | --- | --- |
 | WPubsubServer | [opt], [opt.port], [opt.host], [opt.storage], [opt.tokens] | 建立一個支援 Token 驗證與 LevelDB 持久化儲存的 MQTT Server |
-| WPubsubClient | [opt], [opt.url], [opt.port], [opt.token], [opt.clientId], [opt.timeReconnect], [opt.debug], [opt.funLog] | 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能 |
+| WPubsubClient | [opt], [opt.url], [opt.port], [opt.token], [opt.clientId], [opt.timeReconnect], [opt.debug], [opt.funLog], [opt.handleMessage] | 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能 |
 | WPubsubClientComu | serviceName, funcs, [opt], [opt.url], [opt.port], [opt.token], [opt.timeout], [opt.clientId], [opt.timeReconnect] | 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能 |
 
 <!-- wpt:api:end -->
@@ -54,7 +55,7 @@ Options that decide authentication, where data is written, or where credentials 
 - **`opt` itself** must be a plain object (prototype `Object.prototype` or `null`; only own properties are read). Strings, arrays, class instances, objects that keep the settings on their prototype, `Map`, etc. are rejected (a class instance used to be read as usual by these constructors).
 - Error messages (they never contain the given values): `invalid opt: must be a readable object`, `invalid opt.port: must be an integer from 1 to 65535`, `invalid opt.tokens: must be an array of non-empty strings`, `invalid opt.tokens[i]: must be a non-empty string`, `invalid opt.tokens[i]: must be a readable value` (the element is an accessor; it is never called), `invalid opt.tokens: must be a readable array`, `invalid opt.storage: must be a non-empty string`, `invalid opt.url: must be a non-empty string`, `invalid opt.url: must use one of the protocols mqtt, mqtts, tcp, ssl, tls, ws, wss`, `invalid opt.url: must not contain user info (use opt.token)`, `invalid opt.url: must be <protocol>://<host> without port, path, query or hash (use opt.port)`, `invalid opt.token: must be a string`.
 - In these versions only the client options `clientId` and `timeReconnect` still used their default when invalid (including when reading them throws). In versions after 1.0.100 `clientId` is strict too (see "service call isolation and sessions" below), so only `timeReconnect` still falls back to its default. `timeReconnect` is an integer from 1 to 2147483647 (a larger value used to make the reconnect timer fire every millisecond). Set `opt.debug: true` (optionally with `opt.funLog`) to be warned when a default replaces a given value (once per process for each option).
-- Worker builds (`*.wk.umd.js`): the options are copied to the worker by structured cloning, so a class instance arrives as a plain object, and a function such as `funLog` cannot be passed (`DataCloneError`). An error thrown by the constructor inside the worker arrives as an `error` event, and later calls reject with the same message.
+- Worker builds (`*.wk.umd.js`): the options are copied to the worker by structured cloning, so a class instance arrives as a plain object, and a function such as `funLog` or `handleMessage` cannot be passed (`DataCloneError`). An error thrown by the constructor inside the worker arrives as an `error` event, and later calls reject with the same message.
 - `WPubsubClientComu` with an empty `funcs` array no longer calls `subscribe([])`, which used to print `Invalid topic empty_topic_list`.
 
 To check your settings before upgrading:
@@ -332,6 +333,37 @@ await wpc.clear()
 await wps.clear()
 fs.rmSync(storage, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 })
 ```
+
+## Acknowledge after processing (`opt.handleMessage`)
+By default a `WPubsubClient` acknowledges a message as soon as it receives it, so a message that was being processed when the process crashed, or whose processing failed, is gone. Give `opt.handleMessage` to acknowledge (PUBACK for QoS 1, PUBCOMP for QoS 2; QoS 0 has no acknowledgement) **only after your function has finished successfully**, and let the broker deliver the message again otherwise.
+
+```alias
+import fs from 'fs'
+import WPubsubClient from 'w-pubsub/dist/w-pubsub-client.umd.js'
+
+let wpc = new WPubsubClient({
+    port: 8080,
+    token: 'token-for-test',
+    clientId: 'inbox-worker', //required and must be kept: the broker stores unacknowledged messages for it
+    handleMessage: async ({ topic, message }) => {
+        await fs.promises.appendFile('./inbox.log', `${JSON.stringify({ topic, message })}\n`)
+    },
+})
+wpc.on('error', (err) => {
+    console.log('error', err)
+})
+await wpc.subscribe('task', 1) //use qos 1, see "QoS 2" below
+```
+
+- **Call and arguments.** The function is called once for every received message with `{ topic, message }`, the same values as the `message` event of that message, which is emitted first. Its return value is only used to tell success from failure.
+- **Success.** A synchronous return that is not thenable, or a thenable that fulfils. Then the acknowledgement is sent.
+- **One at a time.** Until the function has settled, nothing else received on that connection is processed: not the next message, and not the acknowledgements of your own `publish`, `subscribe` and `unsubscribe`. So **do not await** `publish` (QoS 1 or 2), `subscribe` or `unsubscribe` of the same client inside the function (it would wait until the keepalive timeout breaks the connection, about 30 to 90 seconds later, and the message would then be processed again); start the call without awaiting it, or publish with QoS 0.
+- **Failure** (the function throws, or the returned thenable rejects). The message is not acknowledged and the thrown value is given, unchanged, to the `error` listeners (without a listener, only a safe summary is printed). For QoS 1 and 2 the client first handles the other messages already delivered on this connection, then drops the connection (`offline`, `close`): once no new call has started for 200 ms. Under continuous traffic that pause never comes, so `max(1000, 5 × timeReconnect)` milliseconds after the failure (and, if a call is running then, once it has settled) the client stops handing over further QoS 1/2 messages of this connection and drops it 200 ms later, so that the acknowledgements already sent get through. It reconnects after `timeReconnect` (`reconnect`, `connect`), and the broker delivers the message again: the function is called with the same `topic` and `message`, and the `message` event is emitted again. A QoS 0 failure is only reported. **A message that always fails is retried after every reconnect** (every `timeReconnect` milliseconds plus the wait above); to discard it, record it yourself and return successfully.
+- **At least once.** If the connection ends while the function is running (network failure, broker restart, keepalive timeout), the message is delivered again after reconnecting and the function is called again, possibly while the first call is still running. A success of the old call acknowledges the message only if it is being processed again on the new connection at that moment; otherwise nothing is sent and the redelivered call acknowledges it. A failure of the old call is reported but does not reconnect again. **Make the function idempotent.**
+- **Keepalive.** While the function runs, nothing from the broker is processed, including the answer to the keepalive ping (default keepalive: 60 seconds). The connection can therefore be dropped once a call runs longer than about 30 seconds (it is dropped at about 90 seconds at the latest), and the message is delivered again. Short calls can also add up: when the messages queued ahead of that answer take more than about 30 seconds in total, the connection is dropped as well. Nothing is lost, but some calls run twice. Keep each call well under 30 seconds.
+- **`clear()`** does not wait for the running function. The message is not acknowledged, so it is delivered again the next time a client connects with the same `clientId`. Messages received after `clear()` are not emitted, not passed to the function and not acknowledged.
+- **QoS 2.** The broker gets PUBREC as soon as the message arrives, so from then on the message exists only in the memory of this process: a retry inside the same process works, but if the process ends (also after `clear()` followed by a new client) the message is lost. If messages must survive a restart, **subscribe with `qos` 1**.
+- **Options.** `opt.handleMessage` must be a function (`invalid opt.handleMessage: must be a function`) and needs `opt.clientId` (`invalid opt.handleMessage: must be used with opt.clientId`; a client with a generated id uses a clean session, so the broker would not keep the message). `WPubsubClientComu` does not accept it (`invalid opt.handleMessage: must not be given to WPubsubClientComu`), and worker builds (`*.wk.umd.js`) cannot pass a function to the worker (`DataCloneError`). `undefined` and `null` mean not given: the client behaves as before.
 
 ## Documentation
 To view documentation or get support, visit [docs](https://yuda-lyu.github.io/w-pubsub/global.html).

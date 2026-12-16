@@ -187,3 +187,15 @@
 - **改規則帳本標題引用時要連同引用處一併改**:README 該節標題由 `token length, subscribe and unsubscribe arguments` 改為含 `publish`,規則帳本之變更紀錄與狀態檔之已處置列皆引了舊標題,漏改即成死連結;改標題前先 Grep 舊標題全文.
 - **帳本之行號要跟著 JSDoc 增減**:類別 JSDoc 加 2 行使其後之 `subscribe`／`unsubscribe`／`publish` 與 `token` 讀取之行號全後移;R-CLIENT-05 之行號自 ps1091b 起即已過時(`:241-243` 實為 `:306-307`),本輪一併重核.行號只供導覽,可靠之索引為函數名與盤點指令.
 
+## 延後確認(`opt.handleMessage`)之陷阱(2026-12-17 ps1282a;mqtt 5.17.0、aedes 1.2.0 實測)
+
+- **確認只以 `messageId` 辨認,且送到「呼叫回呼當下」之連線**:舊連線之處理函數其後成功時直接回呼,mqtt.js 把 PUBACK／PUBCOMP 寫到新連線——aedes 每連線之 `messageId` 由隨機起點編號、重送沿用原 id,故該 id 可能正屬另一則尚未處理成功者(該則即遺失),或同一則送兩次確認而第二次刪掉沿用該 id 之另一則.現行規則:只送給「目前連線已交付而尚未確認」之同一則(R-HANDLE-01 第 10 點).
+- **斷線空檔之確認會排入佇列、CONNACK 時送出**(`client.js` 之 `_storePacket`);重連瞬間送出之確認又可能正值 `aedes-persistence-level` 改寫重送紀錄(`#updateWithBrokerData` 先刪 by-id 鍵再寫)而被忽略.曾試以「離線期間成功者記號、重送時直接確認」處理,因此競態失敗,改為一律不送、由重送之呼叫確認.
+- **佇列逐一處理使一切封包停下**:處理函數未了結前,本端發布／訂閱之確認、PINGRESP 皆不處理.keepalive 只於收到 PUBACK／PUBREC／PUBCOMP／SUBACK／UNSUBACK／PUBREL／AUTH／PINGRESP 時重排(送出與收到 PUBLISH 皆不重排,`handlers/index.js`),故預設 60 秒下單次呼叫逾約 30 秒即可能逾時斷線(不是「90 秒」);積壓累計亦然.
+- **回呼 mqtt.js 後立即 `destroy()` 會丟掉剛送出的確認**:`mqtt-packet` 之 `writeToStream` 先 `cork()`、下一輪事件迴圈才 `uncork()`,同步銷毀 socket 即丟棄緩衝(不需寫入背壓).曾因此使「持續收訊達上限後斷線」那次呼叫之成功確認遺失、該則重做.現行:先停止交付本連線其後之 QoS 1/2、200 ms 後才斷(R-HANDLE-01 第 6 點,T-HM-17).
+- **`done()`(回呼 mqtt.js)可能同步交付下一封包**:回呼函式返回前 mqtt.js 之 `Writable` 即處理下一段緩衝,下一次 `handleMessage` 已在執行;回呼之後的收尾(計時器、狀態)須先確認沒有新呼叫(曾因此在下一則處理中排定 200 ms 斷線).
+- **計時器之決定性測試**:只攔截被測模組所建之 `setTimeout`／`clearTimeout`(以呼叫端堆疊辨認),由測試決定何時觸發;broker、mqtt.js 重連之計時器照舊(`test/api-handle-msg.test.mjs` `fakeClientTimers`).
+- **`end(false)` 要 mqtt.js 續處理佇列**:有在途之本端發布或佇列積壓時,`clear()` 須先放行處理中之呼叫(不確認),否則永不返回.
+- **探測手法**:`mqtt.connect` 是 ESM 命名空間之 getter 不可覆寫;要注入套件未開放之選項(如 keepalive),改包 `mqtt.MqttClient.prototype.connect` 並於其中改 `this.options`.
+- **測試非同步輔助函式不可直接回傳「要保留為未了結」之 promise**:`return pSub` 於 async 函數內等同 `await pSub`,與閘門互等而死鎖;包成 `return { pSub }`.
+

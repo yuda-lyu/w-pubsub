@@ -5,6 +5,7 @@ import get from 'lodash-es/get.js'
 import isestr from 'wsemi/src/isestr.mjs'
 import isstr from 'wsemi/src/isstr.mjs'
 import isPlainObj from 'wsemi/src/isPlainObj.mjs'
+import isfun from 'wsemi/src/isfun.mjs'
 import getOptReader from 'wsemi/src/getOptReader.mjs'
 import j2o from 'wsemi/src/j2o.mjs'
 import evem from 'wsemi/src/evem.mjs'
@@ -181,6 +182,15 @@ function errSubQos(topic, qos) {
  * Session: 指定 `opt.clientId` 者以持久 session 連線（clean 為 false：斷線期間之 QoS 1/2 訊息於同 clientId 重連後補收，結束後 broker 保留其訂閱）；
  * 未指定者自動產生 clientId 並以 clean session 連線（重連時不續用舊 session：斷線期間發布之訊息不補收，結束後 broker 不保留其訂閱與排隊）。
  *
+ * 處理函數（`opt.handleMessage`，須搭配 `opt.clientId`）：給了即改為「處理函數了結且成功後才向 broker 確認」（QoS 1 之 PUBACK、QoS 2 之 PUBCOMP；QoS 0 無確認），未給者收到即確認。
+ * 每收到一則訊息以 `{ topic, message }`（與同一則 `message` 事件之值相同；`message` 事件先派發）呼叫一次；同步回傳非 thenable 或 thenable 兌現為成功。
+ * 同一連線上依序處理：處理函數未了結前，其後收到之任何封包（含本端發布、訂閱之確認）皆不處理，故勿在其中等待同一用戶端之 `publish`（QoS 1/2）、`subscribe`、`unsubscribe`。
+ * 同步拋錯或 thenable 被拒絕為失敗：拋出值原樣交給 `error` 監聽者（無則經診斷出口）；QoS 1/2 不確認，待同一連線上其後已送達之訊息處理完才斷線（連續 200 毫秒沒有下一次呼叫；持續收訊時，於失敗後滿 `max(1000, 5 × timeReconnect)` 毫秒時正在執行之呼叫了結時）、依 `timeReconnect` 重連，broker 重送本則（QoS 0 只通報）。
+ * 處理中連線已結束者（斷線、broker 重啟、keepalive 逾時），重連後本則再次呼叫處理函數（前一次呼叫可能尚未了結），故處理函數須冪等；前一次呼叫其後成功者，僅於同一則正在新連線上再次處理時確認之，其餘不送確認而由重送之呼叫確認。
+ * 處理函數執行中 broker 之任何封包（含 keepalive 之 PINGRESP）皆不處理（keepalive 預設 60 秒）：單次呼叫逾約 30 秒即可能被判逾時而斷線（至遲約 90 秒），排在其前之訊息累計處理逾約 30 秒者亦同；重連後重送（不遺失，部分呼叫重複），故每次呼叫宜遠短於 30 秒。
+ * `clear()` 不等待處理中之處理函數；本則不確認（下次以同 `clientId` 連線時重送），其後收到之訊息不派發、不呼叫處理函數。
+ * QoS 2 之限制：PUBREC 於收到時即送出，訊息只存在本行程記憶體，行程結束（含 `clear()` 後建立新用戶端）即遺失；需跨行程不遺失者，訂閱時指定 `qos` 1。
+ *
  * @param {Object} [opt={}] - 設定選項
  * @param {String} [opt.url='mqtt://localhost'] - MQTT broker 連線 URL, 須恰為<協定>://<主機>(主機為名稱、IPv4或[IPv6]), 協定限 mqtt、mqtts、tcp、ssl、tls、ws、wss(瀏覽器端實際以WebSocket連線: mqtts、ssl、tls、wss加密, 其餘不加密), 不得帶帳密、埠、路徑、查詢或錨點; 給了而無效即拒絕建構
  * @param {Number|String} [opt.port=8080] - Broker 連線 port, 整數1~65535(可為數字字串), 給了而無效即拒絕建構
@@ -189,7 +199,10 @@ function errSubQos(topic, qos) {
  * @param {Number|String} [opt.timeReconnect=2000] - 斷線後重新連線的間隔時間（毫秒）, 整數1~2147483647, 無效者改用預設 2000
  * @param {Boolean} [opt.debug=false] - 是否於一般之鍵改用預設時輸出警告
  * @param {Function} [opt.funLog] - 警告輸出函數, 僅opt.debug為true時有作用, 未給則用console.warn
+ * @param {Function} [opt.handleMessage] - 訊息之處理函數 `({ topic, message }) => any`（可為 async）, 了結且成功後才向 broker 確認; 須搭配opt.clientId; 給了而無效即拒絕建構; 未給(undefined、null)則收到即確認
  * @throws {Error} opt本身非一般物件、opt.url、opt.port、opt.token或opt.clientId給了而無效
+ * @throws {Error} 'invalid opt.handleMessage: must be a function' (opt.handleMessage給了而非函數, 或讀取拋錯)
+ * @throws {Error} 'invalid opt.handleMessage: must be used with opt.clientId' (給了opt.handleMessage而未給opt.clientId)
  * @returns {Object} - 傳回一個具有 `subscribe`、`unsubscribe`、`publish`、`clear` 方法的事件物件
  * @example
  *
@@ -311,6 +324,13 @@ function WPubsubClient(opt = {}) {
     let clientIdGiven = rd.strict('clientId', '', chkClientId, 'a non-empty string without +, # or / of at most 65523 bytes')
     let bAutoId = clientIdGiven === ''
     let clientId = bAutoId ? `cl-${genID()}` : clientIdGiven
+
+    //handleMessage, 訊息之處理函數: 給了即改為處理函數了結且成功後才向broker確認(見下之收訊); 給了而非函數即拒絕建構(未給、undefined、null為未給)
+    let funHandle = rd.strict('handleMessage', null, isfun, 'a function')
+    //須搭配opt.clientId: 未給者以clean session連線, 重連時broker丟棄未確認之訊息, 不確認而等重送無從成立
+    if (funHandle !== null && bAutoId) {
+        throw new Error('invalid opt.handleMessage: must be used with opt.clientId')
+    }
 
     //timeReconnect, 上限為計時器毫秒上限(超過者Node視為1ms)
     let timeReconnect = rd.int('timeReconnect', 2000, { min: 1, max: 2147483647 }, 'an integer from 1 to 2147483647')
@@ -498,9 +518,182 @@ function WPubsubClient(opt = {}) {
         return pm
     }
 
+    //以下bCleared、errSkip、isSkip、wmMsg、fnRelease只用於有給處理函數(funHandle)者; 未給者收訊與確認時點(收到即確認)不變
+    //bCleared, 已呼叫clear()
+    let bCleared = false
+
+    //errSkip, 回呼mqtt.js表示「不確認、續處理下一封包」之標記(以同一參照辨識, 不對外通報)
+    let errSkip = new Error('skip acknowledgement')
+
+    //drop, 待斷開之連線: { stream, due(已達上限), ending(已停止交付其後之QoS 1/2), tQuiet, tMax }, 無待斷者為null
+    let drop = null
+
+    //isSkip, 該訊息是否不派發、不呼叫處理函數、不確認(由broker重送): clear()之後收到者, 以及stream已銷毀或已停止交付(ending)之連線上仍在佇列之QoS 1/2(確認送不出或不再交付, 重連後重送)
+    let isSkip = (packet) => bCleared || (packet.qos > 0 && (client.stream.destroyed || (drop !== null && drop.ending && drop.stream === client.stream)))
+
+    //wmMsg, 已派發message事件之封包 → { topic, message }, 供處理函數取同一則之相同值
+    let wmMsg = new WeakMap()
+
+    //fnRelease, 放行處理中(未了結)之訊息(不確認), 供clear()使end()得以完成
+    let fnRelease = null
+
+    //wmIds, 各連線上已交處理函數之QoS 1/2封包: stream → Map(messageId → { packet }); 已確認者packet為null(只留記號)
+    let wmIds = new WeakMap()
+
+    //isSame, 兩封包是否為同一則(broker重送者)
+    let isSame = (a, b) => a.qos === b.qos && a.topic === b.topic && String(a.payload) === String(b.payload)
+
+    //失敗後之斷線時機(QoS 1/2): 不立即斷開, 先讓同一連線上已送達之其餘訊息處理並確認, 否則broker依原順序重送, 恆失敗之則排在前面者其後各則每次都隨連線被捨棄而永不處理;
+    //該連線之處理函數了結後msDropQuiet毫秒內沒有下一次呼叫即斷開(佇列已處理完); 持續收訊時, 自失敗起msDropMax毫秒後於目前之呼叫了結時停止交付本連線其後之QoS 1/2, 再過msDropQuiet毫秒斷開, 使失敗之則仍會重送.
+    //回呼mqtt.js後不可立即destroy(): 確認封包由mqtt-packet以cork寫出, 下一輪事件迴圈才uncork, 立即銷毀即遺失
+    let msDropQuiet = 200
+    let msDropMax = Math.min(Math.max(1000, 5 * timeReconnect), 2147483647)
+
+    //busy, 尚未了結之處理函數呼叫所屬之stream(同一連線上依序處理, 故至多一個)
+    let busy = null
+
+    //cancelDrop, 撤銷待斷(連線已結束或clear())
+    let cancelDrop = () => {
+        if (drop !== null) {
+            clearTimeout(drop.tQuiet)
+            clearTimeout(drop.tMax)
+            drop = null
+        }
+    }
+
+    //runDrop, 斷開待斷之連線(仍為目前之連線者), mqtt.js依timeReconnect重連後broker重送未確認者(incomingStore保留, QoS 2重送PUBREL)
+    let runDrop = () => {
+        let { stream } = drop
+        cancelDrop()
+        if (client.stream === stream) {
+            stream.destroy()
+        }
+    }
+
+    //endDrop, 停止交付待斷連線其後之QoS 1/2, 並於msDropQuiet後斷開(已停止者不重排)
+    let endDrop = () => {
+        if (drop.ending) {
+            return
+        }
+        drop.ending = true
+        clearTimeout(drop.tQuiet)
+        drop.tQuiet = setTimeout(runDrop, msDropQuiet)
+    }
+
+    //planDrop, 排定斷開stream(已排定者不重排)
+    let planDrop = (stream) => {
+        if (drop !== null) {
+            return
+        }
+        drop = { stream, due: false, ending: false, tQuiet: null, tMax: null }
+        drop.tMax = setTimeout(() => {
+            drop.due = true
+            if (busy !== stream) {
+                endDrop()
+            }
+        }, msDropMax)
+    }
+
+    if (funHandle !== null) {
+
+        //customHandleAcks, mqtt.js於送PUBREC(QoS 2)或派發message(QoS 1)前呼叫(client.options於每封包讀取); isSkip者以失敗回呼, mqtt.js不確認、不派發而續處理下一封包
+        let ackOrigin = client.options.customHandleAcks
+        client.options.customHandleAcks = (topic, message, packet, cb) => {
+            if (isSkip(packet)) {
+                cb(errSkip)
+                return
+            }
+            ackOrigin(topic, message, packet, cb)
+        }
+
+        //handleMessage, mqtt.js於message事件後呼叫(QoS 2為PUBREL時), 回呼callback()才送確認(PUBACK、PUBCOMP)並處理下一封包
+        client.handleMessage = (packet, callback) => {
+            let m = wmMsg.get(packet)
+            if (m === undefined) { //isSkip者, 未派發message事件
+                callback(errSkip)
+                return
+            }
+            wmMsg.delete(packet)
+
+            //stream, 本呼叫所屬之連線
+            let stream = client.stream
+            busy = stream
+            if (drop !== null && drop.stream === stream && !drop.ending) {
+                clearTimeout(drop.tQuiet) //仍有訊息在處理, 尚不斷線
+            }
+
+            //記錄本連線上以此messageId交付之封包
+            if (packet.qos > 0) {
+                let ids = wmIds.get(stream)
+                if (ids === undefined) {
+                    ids = new Map()
+                    wmIds.set(stream, ids)
+                }
+                ids.set(packet.messageId, { packet })
+            }
+
+            //finish, 回呼mqtt.js至多一次: bAck為true即送確認, 否則不確認而續處理下一封包
+            let bDone = false
+            let finish = (bAck) => {
+                if (bDone) {
+                    return
+                }
+                bDone = true
+                if (busy === stream) {
+                    busy = null
+                }
+                //bSend, 是否送確認: 僅送予「目前連線已交付而尚未確認」之同一則. 確認只以messageId辨認, 本呼叫之連線已結束者, broker可能已將該messageId用於另一則(其處理函數未成功, 不得確認),
+                //同一則送兩次亦同; 故連線已斷(含尚未重連)、目前連線尚未交付該則或已確認者不送, 由broker重送後之呼叫確認(重送之呼叫處理中者, 前次之成功得確認之, 處理時間逾連線存續者不致一再重送)
+                let bSend = bAck
+                if (bSend && packet.qos > 0) {
+                    let ids = client.connected && !client.stream.destroyed ? wmIds.get(client.stream) : undefined
+                    let cur = ids === undefined ? undefined : ids.get(packet.messageId)
+                    bSend = cur !== undefined && cur.packet !== null && isSame(cur.packet, packet)
+                    if (bSend) {
+                        cur.packet = null
+                    }
+                }
+                //待斷之連線已達上限: 回呼前即停止交付其後之QoS 1/2(回呼內可能已同步交付下一封包)
+                if (drop !== null && drop.stream === stream && drop.due) {
+                    endDrop()
+                }
+                callback(bSend ? undefined : errSkip)
+                //待斷之連線: 回呼後沒有下一次呼叫者, msDropQuiet內仍無即斷開
+                if (drop !== null && drop.stream === stream && !drop.ending && busy !== stream) {
+                    clearTimeout(drop.tQuiet)
+                    drop.tQuiet = setTimeout(runDrop, msDropQuiet)
+                }
+            }
+            fnRelease = () => finish(false)
+            if (bCleared) { //本則之message監聽器內呼叫clear()
+                Promise.resolve().then(fnRelease)
+            }
+
+            //core, 同步拋錯與thenable之拒絕皆為失敗
+            let core = async() => {
+                await funHandle({ topic: m.topic, message: m.message })
+            }
+            core().then(
+                () => finish(!bCleared), //clear()後了結者不確認, 下次以同clientId連線時重送
+                (err) => {
+                    reportError(err) //原值交error監聽者, 無監聽者經診斷出口
+                    //QoS 1/2: 本呼叫之連線仍是目前之連線且未clear()時, 排定斷開之(時機見planDrop), 依timeReconnect重連後broker重送本則
+                    if (packet.qos > 0 && !bCleared && client.stream === stream && !stream.destroyed) {
+                        planDrop(stream)
+                    }
+                    finish(false)
+                },
+            )
+        }
+
+    }
+
     //message
-    client.on('message', (topic, message) => {
+    client.on('message', (topic, message, packet) => {
         // console.log(`client receive`, clientId, topic, message)
+        if (funHandle !== null && isSkip(packet)) {
+            return
+        }
         let _message = ''
         try {
             let j = message.toString() //mqtt接收message時會變成Buffer, 得轉message.toString()
@@ -511,6 +704,9 @@ function WPubsubClient(opt = {}) {
         }
         catch (err) {
             console.log(err)
+        }
+        if (funHandle !== null) { //於派發前記錄: message監聽器內呼叫clear()者, 本則仍呼叫處理函數
+            wmMsg.set(packet, { topic, message: _message })
         }
         emit('message', { topic, message: _message })
     })
@@ -529,6 +725,9 @@ function WPubsubClient(opt = {}) {
     //error
     client.on('error', (err) => {
         // console.log(`client error`, clientId, err.message)
+        if (err === errSkip) { //handleMessage放行佇列之內部標記(customHandleAcks), 不是錯誤
+            return
+        }
         emit('error', err)
         // ev.emit('error', simplifyError(err), err)
     })
@@ -544,6 +743,7 @@ function WPubsubClient(opt = {}) {
     client.on('close', () => {
         // console.log(`client close`, clientId)
         online = false
+        cancelDrop() //待斷之連線已結束
         if (inner.onClose) {
             inner.onClose()
         }
@@ -560,12 +760,18 @@ function WPubsubClient(opt = {}) {
     //clear
     let clear = () => {
         return new Promise((resolve, reject) => {
+            bCleared = true
+            cancelDrop()
             client.end(false, {}, (err) => {
                 if (err) {
                     return reject(err)
                 }
                 resolve()
             })
+            //處理中者放行(不確認): 有在途發布或佇列積壓時, end()須mqtt.js續處理其後之封包; 不放行則clear()須待處理函數了結(或永不返回); 以microtask避免在呼叫端之堆疊內重入
+            if (fnRelease !== null) {
+                Promise.resolve().then(fnRelease)
+            }
         })
     }
 
