@@ -199,3 +199,15 @@
 - **探測手法**:`mqtt.connect` 是 ESM 命名空間之 getter 不可覆寫;要注入套件未開放之選項(如 keepalive),改包 `mqtt.MqttClient.prototype.connect` 並於其中改 `this.options`.
 - **測試非同步輔助函式不可直接回傳「要保留為未了結」之 promise**:`return pSub` 於 async 函數內等同 `await pSub`,與閘門互等而死鎖;包成 `return { pSub }`.
 
+## aedes 1.2.0 → 2.1.0 與 `clear()` 之修正(2026-12-17 ps1280;mqtt 5.17.0、aedes-persistence-level 9.2.0)
+
+- **安全上限不可靠上游預設**:aedes 之 `maxSubscriptions` 預設 `0`(不限),`nonNegativeIntOr` 又把無效值靜默當成 `0`;本套件須自行以嚴格讀取給值,給了無效即拒絕建構.
+- **升大版要列「新版開始接受什麼」**:2.1.0 起接受 MQTT 5 連線(1.x 拒絕),持久化層丟 v5 properties;不顯式拒絕即等於自行開放新協定.
+- **保留訊息查詢沒有錯誤處理**(1.2.0 亦然):測試於有 SUBSCRIBE 進行中就 `clear()` server,會以 `uncaughtException: Database is not open` 紅在無關之案;測試以包裝 `persistence.createRetainedStreamCombi` 後 `stream/promises` 之 `finished` 等查詢完成再關.
+- **mqtt.js 之 `end()` 兩個坑**:`end(false)` 於 `outgoing` 非空時只等 `outgoingEmpty`(僅收到確認時派發,斷線即永不派發);`offline` 事件派發**之後**才建重連計時器、`reconnect` 派發之後才 `connect()`,監聽器內同步 `end()` 清不到.修法見 R-CLIENT-09.
+- **訂閱被拒(SUBACK 128)之錯誤沒有 `code`**:`ErrorWithSubackPacket`,以訊息 `Subscribe error: Unspecified error` 與 `err.packet.granted` 判定;因連線中斷而失敗者 mqtt.js 於重連時自動重送(驗授權錯誤路徑須讓錯誤只發生一次,否則反覆重連).
+- **修前紅以鏡像根跑**:`src` 取修前版、測試取現行版,一次看出各案是否有鑑別力(本輪 T-CL-03 為行為保持、其餘 9 案紅).QoS 2 訊息於「換新用戶端實例」之重送情境會遺失(R-HANDLE-01 之已載限制),驗重送須用 QoS 1.
+- **跨版本儲存相容須實際寫舊讀新**:以舊版 aedes 寫入離線之 QoS 1/2、新版原地開啟收取,比只讀遷移說明可靠.
+- `npm i` 會一併把 lockfile 內落後之本套件版號同步,diff 多一行版號屬正常.
+- **變異測試的「只有一案擊殺」要查是否偶發**:改錯誤訊息字樣一類的變異由與之無關的案擊殺,多半是假擊殺.本輪 `T-HM-04` 以發布順序斷言 QoS 1 送達順序,而 broker 回 PUBACK 後才發布、連線內封包併發處理(`aedes/lib/client.js` `enqueue`),下一則可超車;單獨跑 30 次全綠,接在其他檔之後連跑(`--no-parallel`)14 次紅 2 次.解法:每則待接收端收到後才發下一則,斷言不變.
+

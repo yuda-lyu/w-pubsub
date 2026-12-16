@@ -1,6 +1,8 @@
 import assert from 'assert'
 import fs from 'fs'
 import {
+    guardPm,
+    capturePersistence,
     getTmpDir,
     cleanDir,
     waitEvent,
@@ -112,6 +114,85 @@ describe('api-persistence', function() {
         await pub2.wpc.publish('ps/restart', 'after-restart', 1)
         msgs = await sub2.inbox.waitCount(3)
         assert.strict.deepStrictEqual(msgs[2], { topic: 'ps/restart', message: 'after-restart' })
+    })
+
+    it('R-PERSIST-04: 離線期間排隊之QoS 2訊息, broker以同storage重啟後仍依序各送一次', async function() {
+        let sub1 = await newClient('ps-sub-5')
+        await sub1.wpc.subscribe('ps/restart2', 2)
+        await closeClient(sub1, 'ps-sub-5')
+
+        let pub = await newClient('ps-pub-5')
+        await pub.wpc.publish('ps/restart2', 'q2-1', 2)
+        await pub.wpc.publish('ps/restart2', 'q2-2', 2)
+        await closeClient(pub, 'ps-pub-5')
+
+        await srv.wps.clear()
+        srv = await startServer({ port, storage })
+
+        let sub2 = await newClient('ps-sub-5')
+        await sub2.inbox.waitCount(2)
+
+        //以其後之即時訊息為界: 此前只收到排隊之2則(各一次, 依序)
+        let pub2 = await newClient('ps-pub-6')
+        await pub2.wpc.publish('ps/restart2', 'q2-live', 2)
+        let msgs = await sub2.inbox.waitCount(3)
+        assert.strict.deepStrictEqual(msgs.map((m) => m.message), ['q2-1', 'q2-2', 'q2-live'])
+    })
+
+    it('R-PERSIST-05: 已送達而未確認之QoS 1訊息, broker以同storage重啟後重送; 確認後自持久化清除', async function() {
+        await srv.wps.clear()
+        let capP = capturePersistence()
+        let release = null
+        let gate = new Promise((resolve) => {
+            release = resolve
+        })
+        try {
+            srv = await startServer({ port, storage })
+
+            let n = 0
+            let called = []
+            let waiters = []
+            let handleMessage = (x) => {
+                n++
+                called.push(x.message)
+                waiters.splice(0).forEach((w) => w())
+                return n === 1 ? gate : undefined //第1次呼叫懸而未決, 即未確認
+            }
+            let waitCalls = async(k) => {
+                while (called.length < k) {
+                    await guardPm(new Promise((resolve) => {
+                        waiters.push(resolve)
+                    }), 15000, `處理函數第${k}次呼叫`)
+                }
+            }
+            let sub = await startClientConnected({ port, clientId: 'ps-sub-6', timeReconnect: 300, handleMessage })
+            clients.push(sub)
+            await sub.wpc.subscribe('ps/inflight', 1)
+            let pub = await newClient('ps-pub-7')
+            await pub.wpc.publish('ps/inflight', 'u1', 1)
+            await closeClient(pub, 'ps-pub-7')
+            await waitCalls(1)
+            assert.strictEqual(await capP.countOutgoing('ps-sub-6'), 1, '未確認者仍在持久化')
+
+            //重啟broker: 該則須由持久化重送
+            let pmAck = null
+            await srv.wps.clear()
+            srv = await startServer({ port, storage })
+            await waitCalls(2)
+            assert.deepStrictEqual(called, ['u1', 'u1'])
+
+            //第2次呼叫已成功: 確認送達broker後自持久化清除
+            pmAck = (async() => {
+                while (await capP.countOutgoing('ps-sub-6') > 0) {
+                    await new Promise((resolve) => setTimeout(resolve, 20))
+                }
+            })()
+            await guardPm(pmAck, 10000, '確認後清除持久化之排隊訊息')
+        }
+        finally {
+            release()
+            capP.restore()
+        }
     })
 
     it('R-PERSIST-03: storage已被另一個server占用(資料庫無法開啟)時, 後啟動者以broker-error通知而不使行程崩潰, 先啟動者不受影響, 後啟動者之clear()可正常結束', async function() {

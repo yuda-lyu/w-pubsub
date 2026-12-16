@@ -35,3 +35,9 @@
 | 29 | 2026-12-17 | 自有套件 | w-pubsub(本套件) | 建議評估開放 `opt.keepalive`(或處理逾時之 opt):`opt.handleMessage` 之呼叫超過約 30 秒即可能被 keepalive 逾時斷線而重做,目前使用端無從調整. | 2026-12-17 注入 keepalive 4 秒實測(單次呼叫 2.5～5.9 秒逾時);mqtt 5.17.0 只於收到確認類封包時重排 keepalive |
 | 30 | 2026-12-17 | 全域技能 | role-coder-for-test §8(計時器) | 建議補一法:函式庫內部之計時器,可依呼叫端堆疊只攔截被測模組所建之 `setTimeout`／`clearTimeout` 並由測試決定何時觸發,真實 I/O(broker、mqtt.js 重連)之計時器照舊;比整體假時鐘適用於含真實網路之整合測試. | `test/api-handle-msg.test.mjs` `fakeClientTimers`(T-HM-16、17) |
 | 31 | 2026-12-17 | 工具 | 機械變異工具 mutcheck | 建議 ①`--timeout-min` 之值為秒,名稱易誤讀為分鐘;②多 agent 同機時 `--cpu-max` 預設 75 使每項變異各等待至 3 分鐘而整輪看似停滯,宜印出等待中與累計等待時間. | 本輪第一次執行因全機 CPU 91～96% 停滯而中止重跑 |
+| 32 | 2026-12-17 | 第三方套件 | aedes(1.2.0、2.1.0) | SUBSCRIBE 之保留訊息查詢以 `stream.pipe()` 串接而無錯誤處理:持久化讀取失敗(如關閉資料庫時查詢尚在進行)即成 `uncaughtException` 使行程結束.本套件未緩解(`clear()` 與訂閱同時發生才觸發).可上游通報,或於本套件對 `createRetainedStreamCombi` 之回傳串流掛錯誤處理. | `aedes/lib/handlers/subscribe.js:416-417`;1.2.0 之探測腳本重現 `Database is not open` |
+| 33 | 2026-12-17 | 第三方套件 | aedes(2.1.0) | 派發去重仍以最高水位計數判定(R-BROKER-05),QoS1 之發布於持久化寫入先慢後快時遺失;本套件之緩解保留. | `aedes/lib/client.js:562-574`;移除緩解後 `test/api-broker-order.test.mjs` 2 failing |
+| 34 | 2026-12-17 | 第三方套件 | mqtt.js(5.17.0) | ①`end(false)` 於有在途發布時只等 `outgoingEmpty`,等候期間斷線即永不回呼;②`offline` 事件派發後才建重連計時器,監聽器內 `end()` 之後仍重連.本套件已於 `clear()` 緩解. | `mqtt/build/lib/client.js` 之 `end`、`_setupReconnect`;`test/api-clear.test.mjs` |
+| 35 | 2026-12-17 | 第三方套件 | aedes(2.1.0) | 安全選項 `maxSubscriptions` 之預設為不限,且無效值靜默退回不限(`nonNegativeIntOr`);使用端須自行檢測. | `aedes/aedes.js:35,67,96` |
+| 36 | 2026-12-17 | 工具 | 機械變異工具 mutcheck | 建議:同一案成為多個互不相干變異之唯一擊殺者時提示「可能為偶發紅之假擊殺」(或對唯一擊殺者於原碼重跑數次再計).本輪偶發案使 6 個變異被誤記為擊殺. | 本輪 `T-HM-04` 為唯一擊殺者之變異含只改訊息字樣者;原碼連跑 14 次該案紅 2 次 |
+| 36 | 2026-12-17 | 第三方套件 | ws(經 mqtt 傳遞相依) | `npm audit` 報 8.0.0~8.22.2 有 high(GHSA-37g9-w4hg-h9qr);`mqtt` 之範圍容許修正版,本輪依「不升 mqtt」未動 lockfile. | `npm audit --omit=dev` |

@@ -10,7 +10,7 @@ import {
 
 //整合測試(本機起broker與client, 不連外): QoS1/2連續發布時, 持久化寫入較慢之較早訊息被超車, 仍須送達持久化訂閱者; 對應規則帳本R-BROKER-05
 //
-//背景(依賴aedes 1.2.0): broker對QoS1先回PUBACK再發布, 發布起點指派brokerCounter, 其後經持久化寫入(LevelDB)才派發; 派發時aedes以「已派發之最高計數」去重,
+//背景(依賴aedes, 2.1.0仍同): broker對QoS1先回PUBACK再發布, 發布起點指派brokerCounter, 其後經持久化寫入(LevelDB)才派發; 派發時aedes以「已派發之最高計數」去重,
 //前一則之寫入較慢而被後一則超車時, 前一則之計數較小而被視為重複並靜默丟棄(遺失). WPubsubServer改以「已派發之計數集合」精確去重(protectDedupe), 只丟棄真正重複者.
 //送達之先後順序不保證(超車後較晚發布者先到), 故斷言以集合為準, 不斷言順序.
 //

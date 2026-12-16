@@ -1,10 +1,13 @@
 {
   "name": "w-pubsub",
-  "version": "1.0.106",
+  "version": "1.0.107",
   "description": "MQTT之發布訂閱伺服端、用戶端與服務調用套件",
   "main": "dist/w-pubsub-server.umd.js",
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "dependencies": {
-    "aedes": "^1.2.0",
+    "aedes": "^2.1.0",
     "aedes-persistence": "^11.0.0",
     "aedes-persistence-level": "^9.2.0",
     "level": "^10.0.0",

@@ -8,9 +8,9 @@
 
 ### R-ARCH-01 建立 broker 一律 `await Aedes.createBroker(opts)`,具名匯入
 
-- 規則:aedes 1.x 移除預設匯出,`aedes(opts)` 會丟錯;持久化 setup 為 async,須 await 啟動完成才可處理連線(遷移指南 `node_modules/aedes/docs/MIGRATION.md`).
+- 規則:aedes 自 1.x 起移除預設匯出(2.x 同),`aedes(opts)` 會丟錯;持久化 setup 為 async,須 await 啟動完成才可處理連線(遷移指南 `node_modules/aedes/docs/MIGRATION.md`).
 - 盤點:Grep `from 'aedes'` 於 `src/`.
-- 站點全集:`src/WPubsubServer.mjs:1`(`import { Aedes } from 'aedes'`)、`:275` 起 `start()` 內 `await Aedes.createBroker(...)`——已套.
+- 站點全集:`src/WPubsubServer.mjs:1`(`import { Aedes } from 'aedes'`)、`:285` `start()` 內 `await Aedes.createBroker(...)`——已套.
 - 判準:`src/` 內無 `import Aedes from 'aedes'`、無 `Aedes(`(不含 `Aedes.createBroker(`)之呼叫.
 
 ### R-ARCH-02 對外維持同步建構;監聽即時、連線延後交給 broker
@@ -22,13 +22,13 @@
 
 ### R-ARCH-03 `clear()` 之關閉順序:等啟動結束 → broker → server → 資料庫
 
-- 規則:`clear()` 須先 `await pmStart`,再依序 `broker.close`、`server.close`、`db.close()`.aedes 1.x 之 `broker.close()` 不關閉持久化資料庫,不自行關閉則同行程無法以同 `storage` 重啟(LevelDB 鎖;舊版實測會以未處理 error 事件使行程崩潰).`server` 未在監聽(如 listen 失敗)時 `closeServer` 直接完成.
+- 規則:`clear()` 須先 `await pmStart`,再依序 `broker.close`、`server.close`、`db.close()`.aedes(1.x、2.x)之 `broker.close()` 不關閉持久化資料庫,不自行關閉則同行程無法以同 `storage` 重啟(LevelDB 鎖;舊版實測會以未處理 error 事件使行程崩潰).`server` 未在監聽(如 listen 失敗)時 `closeServer` 直接完成.
 - 站點:`src/WPubsubServer.mjs` `clear`、`closeBroker`、`closeServer`、`closeDb`.
 - 測試:`test/api-persistence.test.mjs` R-PERSIST-02;`test/api-restart.test.mjs` R-RECONNECT-01.
 
 ### R-ARCH-04 aedes、aedes-persistence、aedes-persistence-level 須同升
 
-- 規則:aedes 1.x 之持久化介面為 async,須搭配 aedes-persistence ≥ 11、aedes-persistence-level ≥ 9.1.2(本套件取 9.2.0,含 `cleanIncoming`);三者之 `package.json` 宣告為 `^1.2.0`、`^11.0.0`、`^9.2.0`.`aedes-persistence-level` 之預設匯出為 `CallBackPersistence` 雙介面(無 callback 時回傳 Promise,`setup` 為 async),可直接用於 aedes 1.x,不需 deep import `asyncPersistence.js`.
+- 規則:aedes 1.x 起之持久化介面為 async,須搭配 aedes-persistence ≥ 11、aedes-persistence-level ≥ 9.1.2(本套件取 9.2.0,含 `cleanIncoming`);三者之 `package.json` 宣告為 `^2.1.0`、`^11.0.0`、`^9.2.0`(2026-12-17 ps1280 升 aedes 2.1.0;`aedes-persistence` 11.0.0 與 `-level` 9.2.0 為當時之最新版,各自帶 `aedes-packet` 4.0.1、3.0.0,`-level` 不保存 MQTT 5 之 properties,見 R-BROKER-07).aedes 2.x 另要求 Node.js ≥ 22.19(`package.json` 之 `engines.node` 同).`aedes-persistence-level` 之預設匯出為 `CallBackPersistence` 雙介面(無 callback 時回傳 Promise,`setup` 為 async),可直接用於 aedes 1.x,不需 deep import `asyncPersistence.js`.
 - 盤點:Grep `"aedes` 於 `package.json`.
 - 判準:三者主版號符合上列;`npm ls aedes aedes-persistence aedes-persistence-level` 無 invalid.
 
@@ -59,25 +59,52 @@
 - 站點:`src/WPubsubClient.mjs:214-240`(`keyOnline`、`timeWaitOnline`、`waitOnline`)、`:246`(喚醒)、`:267,293,321`(三個呼叫點).
 - 測試:`test/api-client-online.test.mjs`——02a(connect 前呼叫三種操作,假時鐘凍結 `setInterval` 不 tick 仍於 connect 後完成;修前紅=逾時懸置)、02b(已 online 不掛監聽)、02c(三種操作各 2 個並行等待者全部喚醒且仍可收訊)、02d(完成後內部監聽歸零、使用者 `connect` 監聽數不變、逾時計時器皆已清除)、02e(逾時語意:200999 ms 仍等待、201000 ms reject `'exceeded attemptNum'`;**修前亦綠**,證語意不變)、02h(逾時前監聽仍在、逾時後移除,三種操作)、02f(斷線重連期間呼叫須待重連成功;修前亦綠)、02i(斷線期間每個呼叫一個監聽、重連後歸零)、02g(移除全部 `connect` 監聽器後等待者仍完成).白箱處(`listenerCount('__online__')`)為本測試所依之內部事件名,改名須同改.變異(`./tmp` 鏡像,M1~M11 皆轉紅,M12 為等價):刪除已 online 之立即返回→02b、02c 紅;只讓第一個等待者掛監聽或只喚醒第一個→02c、02d、02f、02h、02i 紅;喚醒後不移除監聽→02c、02d、02i 紅;喚醒後不清計時器→僅 02d 紅;逾時字串、上限 ±1 週期→02e、02h 紅;逾時不移除監聽→僅 02h 紅;等待者改掛對外 `connect`→02g 等紅;不發內部事件→02a 等紅;M12(喚醒後 `removeAllListeners`)等價(各監聽器已於喚醒時自行移除).
 
-### R-BROKER-05 連續發布之 QoS1/2 訊息不得因持久化寫入較慢而遺失;真正重複者仍須去重(2026-12-02 新增,依賴 aedes 1.2.0 之缺陷以套件內緩解處理)
+### R-BROKER-05 連續發布之 QoS1/2 訊息不得因持久化寫入較慢而遺失;真正重複者仍須去重(2026-12-02 新增,依賴 aedes 之缺陷以套件內緩解處理;1.2.0、2.1.0 皆有)
 
 - 規則:同一發布者連續發布之 QoS1/2 訊息,即使前一則之持久化寫入較慢(負載下)而被後一則超車,持久化訂閱者(`clean:false`)仍須全數收到;同一訊息經重疊訂閱(wildcard)多次派發給同一 client 時只送達 1 次.**順序不保證**(超車後較晚發布者先到;MQTT 要求之同主題同 QoS 依序,aedes 於持久化寫入較慢時不維持,本套件不序列化發布流程,見下).
-- 根因(第三方,aedes 1.2.0):QoS1 先回 PUBACK 才發布(`aedes/lib/handlers/publish.js:92-96`);`brokerCounter` 於 `broker.publish` 起點指派(`aedes/aedes.js:228`、`aedes-packet/packet.js:9`),其後經持久化寫入(`aedes/aedes.js:318-327`,`outgoingEnqueueCombi`)才派發;派發時 `dedupe` 以「已派發之最高計數」去重(`aedes/lib/client.js:103,447-459`),計數較小者被視為重複而靜默丟棄.前一則之寫入較慢被後一則超車時,前一則遺失(注入 300 ms 實測:送 `DELAY-first`、`second`,只收到 `second`).QoS2 不受影響(PUBREC 在 `broker.publish` 之後,同一發布者無法超車).
+- 根因(第三方,aedes;1.2.0 發現,2.1.0 仍在):QoS1 先回 PUBACK 才發布(2.1.0 之 `aedes/lib/handlers/publish.js:130-134`);`brokerCounter` 於 `broker.publish` 起點指派(`aedes/aedes.js:285`、`aedes-packet/packet.js:9`),其後經持久化寫入(`outgoingEnqueueCombi`,`aedes/aedes.js:600`)才派發;派發時 `dedupe` 以「已派發之最高計數」去重(`aedes/lib/client.js:562-574`,於 `:142` 呼叫),計數較小者被視為重複而靜默丟棄.前一則之寫入較慢被後一則超車時,前一則遺失(1.2.0 注入 300 ms 實測:送 `DELAY-first`、`second`,只收到 `second`).QoS2 不受影響(PUBREC 在 `broker.publish` 之後,同一發布者無法超車).
+- 2.1.0 之重驗(2026-12-17 ps1280):移除 `protectDedupe`(只改 `./tmp/` 之複本)跑 `test/api-broker-order.test.mjs`——4 passing、2 failing(05a 之 QoS1 遺失 `DELAY-first`;05b 遺失多則),故緩解保留.
 - 處置(依主控原則 15,套件內處理):`src/WPubsubServer.mjs` `protectDedupe`/`preConnect`——以 aedes 公開之 `preConnect` 選項於連線最前(aedes 於 `registerClient` 之前即還原持久化訂閱,其派發函數於訂閱建立時即被取用)對每個 client 包裝 `deliverQoS`、`deliver0`,改以「已派發之計數集合」精確去重:未見過之計數調整 aedes 內建水位使其放行,真正重複者調整水位使其丟棄(其餘處置仍由 aedes 執行);集合視窗 4096(超過 8192 筆時修剪),視窗外者不記錄(寧可重複不遺失);無 `brokerId` 者(保留訊息)與 `deliverQoS` 降級為 QoS0 時之內部再呼叫不重複判定.依賴 aedes 內部欄位 `client.deliverQoS`/`deliver0`/`duplicates`(不存在時不包裝,由下列測試轉紅).
 - 未採用:①整個停用去重(重疊訂閱會多送);②序列化 broker 發布流程以維持順序(慢訂閱者之背壓會阻塞全 broker 達 `drainTimeout`;retained 之 `storeRetained` 亦在計數指派之後,僅序列化持久化寫入仍不完整).
 - 盤點:Grep `preConnect` 於 `src/`(須 `createBroker` 傳入);Grep `duplicates` 於 `src/`(僅 `protectDedupe` 內).
 - 測試:`test/api-broker-order.test.mjs`(測試替身令持久化寫入變慢,以柵欄訊息判定有無遺失,不等時間):05a(QoS1、QoS2 各一:第 1 則延遲 300 ms,兩則皆收到)、05b(QoS1 連發 30 則,延遲依計數 0~160 ms 循環使相互超車,30 則各收到 1 次)、05c(重疊訂閱只送達 1 次)、05d(QoS0 降級給 QoS1 與 QoS0 訂閱者各 1 次)、05e(9000 則經重疊訂閱各 1 次,觸發集合修剪).變異:移除緩解(等同修前)05a-QoS1、05b 紅;停用去重或讓重複放行 05c 紅;拿掉再呼叫保護 05d 紅;修剪條件錯誤 05e 紅.
 - 因此 `test/api-proto-key.test.mjs` R-CLIENT-01 等不以「收到之總筆數」或「自己發布之回送」為同步點,逐項等待所斷言之訊息.
 
+### R-BROKER-06 每一連線之訂閱數有上限:`opt.maxSubscriptions`(2026-12-17 新增,ps1280)
+
+- 規則:`WPubsubServer` 建 broker 時必傳 `maxSubscriptions`(aedes 之同名選項).aedes 之預設 `0` 為不限,一次 SUBSCRIBE 可帶任意多個 filter(GHSA-7rcr-g932-x8pv),不得沿用其預設.讀法見 R-OPT-02:非負整數(可為數字字串)、`0` 不限、未給／`undefined`／`null` 取 1000、給了而無效即拒絕建構.
+- 預設 1000 之由:`WPubsubClientComu` 之每一連線訂閱數為 `funcs` 之數目加 1(收件 topic,R-COMU-08),`WPubsubClient` 之訂閱數由使用端決定;1000 遠高於一般使用而仍界定單一連線可佔用之持久化與記憶體.超過之使用端須自行加大或設 0.
+- 超過上限之行為(aedes 2.1.0 `lib/handlers/subscribe.js`:`refusedOverCap` :118、套用 :157-161、計數 `client._subscriptionCount` :328、`lib/handlers/unsubscribe.js:82` 扣回;本套件以測試釘住,不重做):超出之 filter 之 SUBACK 回 128、不持久化;同一封包內其餘照常生效;以相異 filter 計,重複之同名不重算;`WPubsubClient.subscribe` 以 `Subscribe error: Unspecified error` reject(mqtt.js 之錯誤,`packet.granted` 含 128,該錯誤無 `code`);`subscribe` 事件仍列出被拒者(`qos` 128);`clean:false` 之 session 於重連時還原之既有訂閱不受上限限制(上限只限制新訂閱).
+- 授權函數之每一路徑皆回呼(aedes 自 1.3.0 起每一連線之 SUBSCRIBE／UNSUBSCRIBE 依序處理,任一路徑不回呼即堵住該連線其後之訂閱):
+
+| 函數 | 路徑 | 回呼 |
+|---|---|---|
+| 本套件 `authenticate` | 缺 `token`／`token` 不符／符合或未設 `tokens` | 皆 `callback(err 或 null, 布林)` |
+| 本套件 `preConnect` | `protectDedupe`、改寫 MQTT 5 之版本號(R-BROKER-07)後 | `callback(null, true)` |
+| aedes 預設 `authorizeSubscribe` | 一律 | `callback(null, sub)` |
+| aedes 預設 `authorizePublish` | `$SYS/` 開頭／其他 | `callback(err)`／`callback(null)` |
+| aedes 預設 `authorizeForward` | 一律 | 同步回傳封包(非回呼式) |
+
+  本套件不覆寫 `authorizeSubscribe`;拒絕與錯誤兩路徑之行為以測試替換該函數驗(T-AUTHZ-01、02:拒絕後下一個 SUBSCRIBE 照常;錯誤回呼者 aedes 關閉該連線,重連後照常).
+- 盤點:Grep `maxSubscriptions` 於 `src/WPubsubServer.mjs`(讀取與傳入 `createBroker` 各須有);Grep `createBroker\(` 於 `src/`(須 1).
+- 測試:`test/api-sub-limit.test.mjs`(埠 8785)T-SUBMAX-01~07、T-AUTHZ-01~02.
+
+### R-BROKER-07 只接受 MQTT 3.1.1 與 3.1(2026-12-17 新增,ps1280)
+
+- 規則:MQTT 5 之 CONNECT 以 CONNACK returnCode 1(Unacceptable protocol version,v3 格式)拒絕,與 aedes 1.x 對 v5 之回應相同,不派發 `client-in`、不呼叫 `authenticate`.實作:`preConnect` 把 `packet.protocolVersion` 之 5 改為 6,使 aedes 2.x 之 `connect.js` 走「不支援之版本」分支(`protocolVersion > 5`);不用 `preConnect` 之拒絕(不回 CONNACK 即斷線)、不用 `authenticate` 之拒絕(只得 135 Not authorized,用戶端會誤判為憑證錯誤而不降版重試).依賴 aedes 於 `preConnect` 之後才讀版本號,升級 aedes 時由 T-VER-01 把關.
+- why:aedes 2.1.0 起接受 protocolVersion 5(1.x 不接受),而本套件之行為、測試與持久化(`aedes-persistence-level` 9.2.0 以 `aedes-packet` 3.0.0 存檔,丟 v5 properties)皆以 3.1.1 為準;開放 MQTT 5 須另行裁示並補測,不得隨升版自行開放.
+- 盤點:Grep `packet\.protocolVersion` 於 `src/WPubsubServer.mjs`(僅 `preConnect` 內:判定與改寫).
+- 測試:`test/api-sub-limit.test.mjs` T-VER-01(v5 回 code 1、v4 與 v3〔MQIsdp〕照常).
+
 ## 一之二、程式規則(opt 檢測、服務調用與 console;2026-12-04 新增,ps894)
 
 ### R-OPT-01 `WPubsubServer` 之安全相關與寫入目標 opt 給了而無效即拒絕建構
 
-- 規則:opt 一律經 wsemi `getOptReader` 讀(須一般物件、只讀自有屬性、每鍵一次),全部檢測先於任何副作用(`new Level`、`listen`).`port`(監聽埠,`rd.strictInt` `{ use: 'port' }`)、`tokens`(安全:空陣列＝不驗證)、`storage`(持久化寫入目標)用嚴格讀取,給了而無效即同步 `throw`(非一般物件之 opt 亦拒).`tokens` 之元素由 `copyTokens`(wsemi `chkValues` 種類 `S1`)逐一驗(非空原始字串;稀疏位置不合;存取器元素不呼叫而拒),集合 `stTokens` 取檢測當下之副本,`authenticate` 之「是否驗證」(`stTokens.size === 0`)與查詢皆只用此副本,不得讀呼叫端之陣列.**不得**改回「讀不到／型別不對即當成未給」——預設 `[]` 代表全部放行(修前 `tokens: 'abc'`、`['']`、`[undefined]`、`123` 皆全部放行,實測).
+- 規則:opt 一律經 wsemi `getOptReader` 讀(須一般物件、只讀自有屬性、每鍵一次),全部檢測先於任何副作用(`new Level`、`listen`).`port`(監聽埠,`rd.strictInt` `{ use: 'port' }`)、`tokens`(安全:空陣列＝不驗證)、`storage`(持久化寫入目標)、`host`(R-OPT-06)與 `maxSubscriptions`(R-BROKER-06)用嚴格讀取,給了而無效即同步 `throw`(非一般物件之 opt 亦拒).`tokens` 之元素由 `copyTokens`(wsemi `chkValues` 種類 `S1`)逐一驗(非空原始字串;稀疏位置不合;存取器元素不呼叫而拒),集合 `stTokens` 取檢測當下之副本,`authenticate` 之「是否驗證」(`stTokens.size === 0`)與查詢皆只用此副本,不得讀呼叫端之陣列.**不得**改回「讀不到／型別不對即當成未給」——預設 `[]` 代表全部放行(修前 `tokens: 'abc'`、`['']`、`[undefined]`、`123` 皆全部放行,實測).
 - 維持之行為(不得改變):`tokens` 未給、`undefined`、`null`、`[]` 皆允許所有連線;建構時白名單為空者其後呼叫端改寫該陣列亦不影響.
 - 2026-12-04 收嚴:建構時非空者其後清空該陣列仍須驗證(修前 `tokens.length = 0` 即全部放行;外審指出,實測屬實).
 - 訊息(固定詞彙、不帶值):`invalid opt: must be a readable object`、`invalid opt.tokens: must be an array of non-empty strings`、`invalid opt.tokens[i]: must be a non-empty string`、`invalid opt.tokens[i]: must be a readable value`(存取器元素)、`invalid opt.tokens: must be a readable array`(`length` 不可信)、`invalid opt.storage: must be a non-empty string`.
-- 盤點:Grep `get\(opt` 於 `src/`(須 0);Grep `rd\.strict\(` 於 `src/`(server 3 處:`host`、`storage`、`tokens`;client 4 處:`url`、`token`、`clientId`、`handleMessage`〔2026-12-16 起〕;2026-12-11 起);Grep `rd\.strictInt\(` 於 `src/`(須 2:兩處 `port`);Grep `getOptReader\(` 於 `src/`(須 4:server 1、client 1、`WPubsubClientComu` 2(建構與每次呼叫)).
+- 盤點:Grep `get\(opt` 於 `src/`(須 0);Grep `rd\.strict\(` 於 `src/`(server 3 處:`host`、`storage`、`tokens`;client 4 處:`url`、`token`、`clientId`、`handleMessage`〔2026-12-16 起〕;2026-12-11 起);Grep `rd\.strictInt\(` 於 `src/`(須 3:兩處 `port`、server `maxSubscriptions`;2026-12-17);Grep `getOptReader\(` 於 `src/`(須 4:server 1、client 1、`WPubsubClientComu` 2(建構與每次呼叫)).
 - 站點:`src/WPubsubServer.mjs` `copyTokens`、`getOptReader`/`rd.strict` 段、`authenticate`.
 - 測試:`test/api-opt.test.mjs` R-OPT-01a(21 種無效 `tokens`,含不拋錯之存取器元素〔斷言呼叫 0 次〕)、01b(opt 非一般物件、`tokens` 存取器拋錯)、01c(未給/`undefined`/`null`/`[]` 放行)、01d(白名單)、01e(建構時 `[]` 其後改寫)、01f(建構時非空、其後清空)、02a(`storage`);無效案另斷言不開啟資料庫(攔 `Level.prototype.open`)、不監聽.
 
@@ -88,6 +115,7 @@
 | server | `tokens` | `rd.strict`＋`copyTokens` | 拒絕建構 | 安全相關(已套) |
 | server | `storage` | `rd.strict`,非空字串 | 拒絕建構 | 寫入目標(已套) |
 | server | `port` | `rd.strictInt` `use:'port'` | 拒絕建構 | 決定服務開在何處(主控 2026-12-04 裁示,K3 例外;已套) |
+| server | `maxSubscriptions` | `rd.strictInt`,`min: 0`,預設 1000(可為數字字串) | 拒絕建構(`invalid opt.maxSubscriptions: must be a non-negative integer`);未給／`undefined`／`null` 取 1000,`0` 不限 | 已套(2026-12-17 ps1280,R-BROKER-06):安全相關(GHSA-7rcr-g932-x8pv),改預設或靜默改不限即失去防護 |
 | client | `url` | `rd.strict`＋`chkUrl`(R-OPT-04) | 拒絕建構 | 安全相關:憑證與訊息送往處;改預設會靜默改連 localhost(已套) |
 | client | `token` | `rd.strict`,字串且 UTF-8 ≤ 65535 位元組(`''` 有效;`isstr`＋`chkByteLen`) | 拒絕建構(`invalid opt.token: must be a string of at most 65535 bytes`,非字串與超長同一訊息、不含值) | 安全相關:憑證(已套);長度上限 2026-12-12 ps1091(R-CLIENT-05):`token` 進 CONNECT 封包之 username 欄,超長者無法編碼 |
 | client | `port` | `rd.strictInt` `use:'port'` | 拒絕建構 | 決定憑證送往何處(主控裁示;已套) |
@@ -323,6 +351,21 @@
 - 測試:`test/api-pub-qos.test.mjs`(埠 8782)T-PUBQ-01(`qos` 為 0、1、2、`-0`、省略、`undefined` 照常發布,server 端收到之 `qos` 依序為 0、1、2、0、2、2,訂閱者收到,每則只一筆)、T-PUBQ-02[形式](33 種無效值各一案:reject 固定訊息、不同步拋出、其後 `connect`／`close`／`offline` 計數為 1／0／0、server 無 `client-out`、server 端自此 client 新增之 PUBLISH 只有其後之兩筆有效發布〔一筆 QoS 1 確認連線完好、一筆 QoS 2 為收尾——aedes 並行處理同一段 socket 資料內之封包,QoS 2 須先持久化,其 `publish` 事件可晚於其後之 QoS 1,收尾之 QoS 2 發布完成〔PUBCOMP〕後才數筆數,使以 QoS 2 誤送出之錯誤實作〔`'2'`、`[2]`、`new Number(2)`、`2n`〕亦被抓到〕)、03(讀取即拋錯之值同 reject)、04(topic 之檢查先於 `qos`:7 種無效 topic × `qos` 為 3 與 `null` 皆報 topic;`qos` 之檢查先於 msg 之處理:循環參考之 msg 配無效 `qos` 報 `qos`、配有效 `qos` 維持原生 `TypeError`)、05(尚未上線即 reject 不等待,topic 與 `qos` 皆無效報 topic;其後於同一埠起 broker 使之上線,server 只收到上線後之有效發布)、06(被拒後同一 client 之有效發布 0、1、2、省略各 3 輪與訂閱照常且順序不變).
 - 殘餘(未修):`msg` 之處理不檢查——循環參考、`BigInt` 等 `JSON.stringify` 拋錯者於 `qos` 有效時仍以原生 `TypeError` reject(尚未上線時先等待上線),連線不中斷,不送出;`msg` 為 `undefined` 時 payload 為 `{}`(`msg` 欄位被 JSON 略去,接收端得 `''`).
 
+### R-CLIENT-09 `clear()` 之完成不依賴連線存活,且其後不再重連(2026-12-17 新增,ps1280;承接 ps1282a 外審所指之兩個既有缺陷)
+
+- 規則:
+  1. 已連線者先送完在途之 QoS 1/2 發布才結束(`end(false)`);未連線(斷線中、連線建立中)或等候期間斷線者直接結束,不得永不返回.
+  2. 尚未了結之本端 `publish` 由 `clear()` 以 `Error('Connection closed')` reject(mqtt.js 強制結束後不再回呼其 callback).
+  3. 於 `offline`、`reconnect` 監聽器內呼叫 `clear()` 亦不得再重連:mqtt.js 於該兩事件派發**之後**才建重連計時器／呼叫 `connect()`,監聽器內同步 `end()` 清不到,故延後至派發結束(microtask)才結束.
+  4. 重複呼叫:`client.disconnecting` 為真者直接 `end()` 回呼,在途發布由先前者了結.
+  5. 與 `opt.handleMessage` 之併用見 R-HANDLE-01 第 8 點.
+  6. 供第 2 點用之中止清單:`publish` 了結時移出、`clear()` 放棄後清空,長時間執行不累積.
+- why(依賴 mqtt 5.17.0 `end(force, opts, cb)`):`force` 為否而 `outgoing` 非空時只等 `outgoingEmpty`,該事件僅於收到確認時派發(`handlers/ack.js`),斷線即永不派發;斷線中呼叫 `end(false)` 即懸置;`offline` 之後才建重連計時器,監聽器內 `end()` 清不到.升級 mqtt 時須跑本規則之測試.
+- 盤點:Grep `client\.end\(` 於 `src/WPubsubClient.mjs`(僅 `endClient` 內);Grep `emitBeforeReconnect\(` 於該檔(須 2:`reconnect`、`offline`);Grep `sInflight\.add\(` 與 `sInflight\.delete\(` 各須 1(`publish`).
+- 站點:`src/WPubsubClient.mjs`(`bBeforeReconnect`、`emitBeforeReconnect`、`sInflight`、`publish`、`endClient`、`clear`).
+- 測試:`test/api-clear.test.mjs`(埠 8784)T-CL-01~10;T-CL-01~09(10 個 `it`,T-CL-01 分 qos 1、2)之修前紅為 9 failing、1 passing(T-CL-03 為既有之正常行為);T-CL-10(中止清單不累積,修前無此清單)以白箱取得清單(建構期間替換全域 `Set`).
+- 刻意未改:`clear()` 時仍在等待上線之 `subscribe`／`unsubscribe`／`publish` 依 R-CLIENT-02 等到逾時(201 s)才 reject.
+
 ### R-HANDLE-01 `opt.handleMessage`:處理函數了結且成功後才向 broker 確認(2026-12-16 新增,排程第 1282 項)
 
 - 規則(需求:使用端把訊息處理完〔如寫入收件匣〕才確認,處理中當掉、斷線或處理失敗者由 broker 重送):
@@ -334,7 +377,7 @@
   6. 斷線時機(`planDrop`):**不立即**斷開.立即斷開時 broker 依原順序重送,恆失敗之則排在前面者,其後各則每次都隨連線被捨棄而永不處理(實測,T-HM-10 之 m1／m2 恆失敗案於立即斷線版紅).作法:該連線之處理函數了結後 200 ms 內沒有下一次呼叫即斷(`done()` 可能於 `callback` 內同步交付下一封包,已有呼叫進行中者不排定);持續收訊時自失敗起 `max(1000, 5×timeReconnect)` ms(上限 2147483647)後,於目前呼叫了結時(當下無呼叫者立即)**停止交付本連線其後之 QoS 1/2**(`endDrop`),200 ms 後才斷開——PUBACK 由 mqtt-packet 以 `cork`、次一輪 `uncork` 寫出,於 `callback` 之後同步 `destroy()` 會丟掉已成功者之確認(T-HM-17 於修前版紅);`close`、`clear()` 撤銷.
   10. 確認只送給「**目前連線已交付而尚未確認**」之同一則(`wmIds`:stream → messageId → 封包;同一則＝qos、topic、payload 皆同),且每一則至多一次;其他情形(連線已斷含尚未重連、目前連線尚未交付該則、已確認)一律不送,由 broker 重送後之呼叫確認.理由:前次(舊連線)呼叫其後成功時,mqtt.js 把確認送到目前連線而 broker 只認 messageId——(a) 同一 id 可能已用於另一則(aedes 1.2.0 每連線由隨機起點編號),確認即把未處理成功之訊息刪掉(T-HM-14 實測遺失);(b) 同一則送兩次確認,第二次同樣可能刪掉沿用該 id 之另一則;(c) 重連瞬間送出之確認可能正值 aedes 改寫重送紀錄(`aedes-persistence-level` 之 `#updateWithBrokerData` 先刪 by-id 鍵再寫)而被忽略.重送之呼叫正在處理中者,前次之成功仍確認之(處理時間逾連線存續者不致一再重送).
   7. 跳過(`isSkip`):`clear()` 後收到者,以及 stream 已銷毀或待斷(已達上限)而仍在佇列之 QoS 1/2(確認送不出或不再交付,重連後重送).QoS 0 佇列者仍處理(無重送,跳過即遺失).
-  8. `clear()`:設旗標、撤銷待斷後 `end(false)`;處理中者以 microtask 放行(不確認),因 mqtt.js 之 `end()` 須等在途之本端發布完成,且佇列有積壓時 stream 暫停而 `close` 不發(不放行時 `clear()` 須待處理函數了結或永不返回,實測).
+  8. `clear()`:設旗標、撤銷待斷後結束用戶端(R-CLIENT-09:已連線 `end(false)`,未連線 `end(true)`);處理中者以 microtask 放行(不確認),因 mqtt.js 之 `end()` 須等在途之本端發布完成,且佇列有積壓時 stream 暫停而 `close` 不發(不放行時 `clear()` 須待處理函數了結或永不返回,實測).
   9. `WPubsubClientComu` 不收(理由:服務調用之請求與回應亦經同一用戶端).
 - 限制(README 已載):處理函數未了結前同一連線之任何封包(含本端 `publish`／`subscribe`／`unsubscribe` 之確認)皆不處理,於其中等待 QoS 1/2 發布或訂閱者要待 keepalive 逾時斷線後才解開,且本則會再處理一次;keepalive 之 PINGRESP 亦排在佇列中(mqtt 5.17.0 只於處理 PUBACK／PUBREC／PUBCOMP／SUBACK／UNSUBACK／PUBREL／AUTH／PINGRESP 時重排 keepalive,送出與收到 PUBLISH 皆不重排),預設 60 秒下單次呼叫逾約 30 秒即可能逾時(至遲約 90 秒),佇列中排在前面之訊息累計處理逾約 30 秒者亦同;重連後重送,不遺失、部分呼叫重複(2026-12-17 注入 keepalive 4 秒實測:單次呼叫於開始後 2.5 秒〔收訊時距上一個 broker 封包 3.5 秒〕與 5.9 秒〔距 0.1 秒〕逾時;40 則各 300 ms 之積壓逾時 2 次、呼叫 42 次、無遺失);QoS 2 於 PUBREC 後訊息只在本行程記憶體,行程結束即遺失,需跨行程者訂閱 `qos` 1;不設處理逾時與 keepalive 之 opt.
 - 盤點:Grep `client\.handleMessage =` 於 `src/`(須 1);Grep `client\.options\.customHandleAcks` 於 `src/`(須 2:取原值、覆寫);Grep `stream\.destroy\(` 於 `src/`(須 1:`runDrop`);Grep `planDrop\(` 於 `src/`(須 1,呼叫點於失敗分支);Grep `rd\.status\('handleMessage'\)` 於 `src/WPubsubClientComu.mjs`(須 1);Grep `callback\(bSend` 於 `src/`(須 1:唯一送確認之處).
@@ -345,7 +388,7 @@
 |---|---|---|
 | T-HM-01、02 | H-01、H-02 | 型別與存取器拋錯即拒絕且不連線;未給／`null` 通過;檢查順序 |
 | T-HM-03 | H-03 | 未給者收到即確認(async `message` 監聽器未完成亦然) |
-| T-HM-04 | H-04 | 各型訊息與非 JSON 之值與 `message` 事件相同,事件在前 |
+| T-HM-04 | H-04 | 各型訊息與非 JSON 之值與 `message` 事件相同,事件在前(各則待處理函數收到後才發下一則:QoS 1／2 送達順序不保證,R-BROKER-05) |
 | T-HM-05 | H-05 | QoS 1、2 各一:處理中其後封包(含 SUBACK)不處理 |
 | T-HM-06 | H-06 | 處理中 `clear()` 後再連重送(Promise 與 thenable);各種成功回傳皆確認不重送 |
 | T-HM-07 | H-07 | 同步拋錯、拒絕、async、thenable:原值交 `error`、`offline`／`close`／`reconnect`／`connect`、重送;無監聽者之診斷輸出不含訊息;非 Error 值 |
@@ -447,6 +490,9 @@
 | T-COMU-ISO-01~03、T-COMU-REPLY-01、T-COMU-SVC-01b、T-COMU-INBOX-01 | 見 R-COMU-08(呼叫端互不可見、訂閱分離、信任邊界之記錄、`replyTo` 驗證、`reqServiceFunc` 之保留前綴、`clientId` 長度上限與收件 topic) | `test/api-comu-iso.test.mjs` |
 | T-SESS-01~08 | 見 R-SESS-01(clean session、死 session 不排隊、持久 session 只留收件 topic、不補收、`'connection lost'`、有給 clientId 而 broker 遺失 session、未給 clientId 之提供者為 clean)、R-COMU-08(T-SESS-06:收件 topic 之訂閱被拒後重試) | `test/api-session.test.mjs` |
 | T-HM-01~23 | 見 R-HANDLE-01(`opt.handleMessage`:讀取與型別、依序處理、成功才確認、失敗重連重送、`clear()`、`WPubsubClientComu` 拒收、舊呼叫之確認) | `test/api-handle-msg.test.mjs` |
+| T-CL-01~10 | 見 R-CLIENT-09(`clear()`:斷線後在途發布、等候期間斷線、已連線仍先送完、`offline`／`reconnect` 監聽器內呼叫不再重連、連線建立中、與 `handleMessage` 併用、等候訂閱確認期間斷線、中止清單不累積) | `test/api-clear.test.mjs` |
+| T-SUBMAX-01~07、T-AUTHZ-01/02、T-VER-01 | 見 R-BROKER-06(訂閱上限與授權回呼)、R-BROKER-07(MQTT 版本) | `test/api-sub-limit.test.mjs` |
+| R-PERSIST-04、05 | broker 重啟後離線之 QoS 2 依序各一次補收;已送達未確認之 QoS 1(`handleMessage` 處理中)重啟後重送,確認後自持久化移除 | `test/api-persistence.test.mjs` |
 | (既有)事件序列 | server/client 事件之整體序列(`pubsub.test.mjs`)與服務調用(`pubsub_comu.test.mjs`);各含一個「broker 啟動延遲 3500 ms(持久化 setup 注入延遲)」之負載模擬變體,事件序列須不變 | `test/pubsub.test.mjs`、`test/pubsub_comu.test.mjs` |
 
 ### 埠與資料夾分配(固定,≥ 8000,各測試檔不同)
@@ -473,6 +519,8 @@
 | `api-sub-arg.test.mjs` | 8781(T-SUB-06、07 另以 `listen(0)` 取一個無人監聽之埠供離線案,其後於該埠起 broker) | `test/_tmp/api-sub-arg/` 下 `db`、`db-late`、`db-snap` |
 | `api-pub-qos.test.mjs` | 8782(T-PUBQ-05 另以 `listen(0)` 取一個無人監聽之埠供離線案,其後於該埠起 broker) | `test/_tmp/api-pub-qos/` 下 `db`、`db-late` |
 | `api-handle-msg.test.mjs` | 8783(各案依序起 server;T-HM-11 以同 storage 重啟) | `test/_tmp/api-handle-msg/` 下各案一夾 |
+| `api-clear.test.mjs` | 8784(各案依序起 server) | `test/_tmp/api-clear/` 下各案一夾 |
+| `api-sub-limit.test.mjs` | 8785(各案依序起 server) | `test/_tmp/api-sub-limit/` 下各案一夾 |
 
 8766-8769 為探測腳本(`./tmp/`)保留,不入測試.
 
@@ -480,8 +528,8 @@
 
 | 改動 | 須跑 |
 |---|---|
-| `src/WPubsubServer.mjs`(broker、持久化、關閉、驗證) | 全部(`npm test`,約 10 秒) |
-| `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部;另 `api-comu-rpc.test.mjs`(R-CLIENT-03)、`api-pub-qos.test.mjs`(R-CLIENT-08)、`api-sub-arg.test.mjs`(R-CLIENT-07)、`api-unsub-arg.test.mjs`(R-CLIENT-06)、`api-handle-msg.test.mjs`(R-HANDLE-01) |
+| `src/WPubsubServer.mjs`(broker、持久化、關閉、驗證) | 全部(`npm test`,約 35 秒) |
+| `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部;另 `api-comu-rpc.test.mjs`(R-CLIENT-03)、`api-pub-qos.test.mjs`(R-CLIENT-08)、`api-sub-arg.test.mjs`(R-CLIENT-07)、`api-unsub-arg.test.mjs`(R-CLIENT-06)、`api-handle-msg.test.mjs`(R-HANDLE-01)、`api-clear.test.mjs`(R-CLIENT-09) |
 | `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs`、`api-comu.test.mjs`、`api-opt.test.mjs`、`api-comu-rpc.test.mjs`、`api-listener-isolation.test.mjs`、`api-comu-iso.test.mjs`、`api-session.test.mjs`、`api-handle-msg.test.mjs`(T-HM-13) |
 | `src/chkClientId.mjs`、`src/clientInner.mjs`(2026-12-11 新)、`src/chkByteLen.mjs`(2026-12-12 新) | 全部(`WPubsubClient` 皆經之) |
 | `test/tools/childLongTopic.mjs` | `api-topic-limit.test.mjs` |
@@ -587,6 +635,7 @@
 
 ## 三、破壞性變更紀錄
 
+- 2026-12-17(1.0.106 之後,ps1280):改用 aedes 2.1.0(原 1.2.0;修 GHSA-7rcr-g932-x8pv、GHSA-mc7q-4fqm-xcc7、GHSA-c2x5-2w4r-hm72、GHSA-pxv9-wgpm-p888),`mqtt-packet` 10;**須 Node.js ≥ 22.19**(`package.json` 之 `engines`);`WPubsubServer` 新增 `opt.maxSubscriptions`,**預設 1000**(原不限;超過者 SUBACK 128),給了而無效即拒絕建構;MQTT 5 之連線拒絕(與 1.x 之可觀察行為相同);`clear()` 於斷線中不再永不返回、`offline`／`reconnect` 監聽器內呼叫不再重連,未了結之 `publish` 以 `Error('Connection closed')` reject(原懸置);儲存格式相容(1.2.0 寫入之 LevelDB 由 2.1.0 讀出,離線之 QoS 1/2 實測送達).詳見 `README.md`〈Breaking changes (aedes 2.x and subscription limit, versions after 1.0.106)〉與 R-BROKER-06、R-BROKER-07、R-CLIENT-09.
 - 2026-11-09:改用 aedes 1.2.0(原 0.51.3;0.x 無安全公告回補,見 `sgud/exp/experience.md`).對外 API 無簽名變更;須 Node.js ≥ 20(UMD 載入 ESM-only 之 aedes 另須 ≥ 20.19 / 22.12);`clear()` 現在亦關閉資料庫;broker 啟動失敗改發 `broker-error`.詳見 `README.md`〈Upgrade notes〉.
 - 2026-12-04(1.0.87 之後):`WPubsubServer` 之 `tokens`、`storage` 與 `WPubsubClient`/`WPubsubClientComu` 之 `url`、`token` 給了而無效,以及非一般物件之 `opt`,建構即同步拋錯(原靜默改用預設;`tokens` 原型別不對即全部放行).是否驗證與白名單於建構時定案(原清空陣列即全部放行);兩建構子之 `port` 給了而無效即拒絕(原 `0`／非整數取 8080、`'0x10'` 為 16、`70000` 拋 `ERR_SOCKET_BAD_PORT`);client `url` 須恰為 `<協定>://<主機>` 且協定限 7 種、不得帶帳密/埠/路徑/查詢(R-OPT-04);`timeReconnect` 超過 2147483647 改用預設(原退化為 1 ms 重連);`funcs` 為空不再呼叫 `subscribe([])`.詳見 `README.md`〈Breaking changes〉與 R-OPT-01、R-OPT-02、R-OPT-04.
 - 2026-12-05(1.0.89 之後,排程第 901 項):`WPubsubClientComu.reqServiceFunc` 之輸入、成功值與拒絕值改以 JSON 編碼傳輸(線上格式不變,新舊版互通)——任何深度之 Error 變一般物件(不含 stack,自定義 `toJSON` 不採用),拒絕值整份與任何深度之 Error 之憑證遮成 `***`;不可序列化者以固定字串 reject(原懸置或原生 TypeError);請求預設 300000 ms 逾時(`opt.timeout`,每次呼叫 `optReq.timeout` 覆蓋,`0` 不逾時;原無逾時);`clear()` 使等待者 reject `'client cleared'`、其後呼叫立即 reject;`serviceName`／`func`／組出之 topic 與 `publish` 之 topic 無效即固定訊息 reject(原無限重連且 `clear()` 永不返回);訂閱失敗即 reject 不發布;有等待者之未知回應 reject `'invalid response'`;`invalid mode` 不再帶值;`publish` 之二進位 payload 不保留(經 JSON)。詳見 `README.md`〈Breaking changes (service calls)〉與 R-COMU-03~07、R-CLIENT-03.

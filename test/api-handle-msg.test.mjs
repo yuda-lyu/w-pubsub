@@ -373,12 +373,16 @@ describe('api-handle-msg', function() {
             await x.c.subscribe('t/h04', qos)
 
             let msgs = ['abc', 42, { a: 1, b: [2, 'z'] }, null, '']
-            for (let m of msgs) {
-                await pub('t/h04', m, qos)
+            //QoS1/2之送達順序不保證(broker回PUBACK後才發布, 下一則可超車, 見規則帳本R-BROKER-05), 故每則待處理函數收到後才發下一則, 以因果固定先後
+            let sends = [
+                ...msgs.map((m) => () => pub('t/h04', m, qos)),
+                () => raw('t/h04', 'not json {', qos),
+                () => raw('t/h04', '{"x":1}', qos),
+            ]
+            for (let i = 0; i < sends.length; i++) {
+                await sends[i]()
+                await rec.waitCalls(i + 1)
             }
-            await raw('t/h04', 'not json {', qos)
-            await raw('t/h04', '{"x":1}', qos)
-            await rec.waitCalls(msgs.length + 2)
 
             let expected = [...msgs, '', ''].map((message) => ({ topic: 't/h04', message }))
             assert.strict.deepStrictEqual(rec.calls, expected)
