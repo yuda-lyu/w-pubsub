@@ -276,12 +276,23 @@ describe('api-opt', function() {
     it('R-OPT-01a: opt.tokens給了而非「非空字串之陣列」即拒絕建構(不改用預設而全部放行)', async function() {
         let mArr = 'invalid opt.tokens: must be an array of non-empty strings'
         let mElem = (i) => `invalid opt.tokens[${i}]: must be a non-empty string`
-        let mRead = 'invalid opt.tokens: must be a readable array'
+        let mRead = (i) => `invalid opt.tokens[${i}]: must be a readable value`
 
         let throwing = ['a']
         Object.defineProperty(throwing, 0, {
             get() {
                 throw new Error('boom')
+            },
+            enumerable: true,
+        })
+
+        //元素為存取器者不呼叫之, 亦不收其回傳值(檢測之值須即使用之值)
+        let nGet = 0
+        let getter = ['a', 'b']
+        Object.defineProperty(getter, 1, {
+            get() {
+                nGet++
+                return 'b'
             },
             enumerable: true,
         })
@@ -306,13 +317,15 @@ describe('api-opt', function() {
             ['稀疏陣列', new Array(2), mElem(0)],
             ['包裝物件', [new String('a')], mElem(0)], // eslint-disable-line no-new-wrappers
             ['巢狀陣列', [['a']], mElem(0)],
-            ['元素讀取拋錯', throwing, mRead],
+            ['元素為不拋錯之存取器', getter, mRead(1)],
+            ['元素讀取拋錯', throwing, mRead(0)],
         ]
         for (let [label, tokens, message] of cases) {
             let storage = newStorage()
             await expectServerRejected({ port, storage, tokens }, message, `tokens=${label}`)
             assert.ok(!fs.existsSync(storage), `tokens=${label}: 拋錯前不得建立storage`)
         }
+        assert.strict.equal(nGet, 0, '元素之存取器不得被呼叫')
     })
 
     it('R-OPT-01b: opt本身非一般物件, 或opt.tokens讀取拋錯, 皆拒絕建構(不得因讀不到而全部放行)', async function() {

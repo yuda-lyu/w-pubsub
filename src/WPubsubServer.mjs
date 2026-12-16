@@ -6,34 +6,20 @@ import get from 'lodash-es/get.js'
 import isestr from 'wsemi/src/isestr.mjs'
 import iseobj from 'wsemi/src/iseobj.mjs'
 import getOptReader from 'wsemi/src/getOptReader.mjs'
+import chkValues from 'wsemi/src/chkValues.mjs'
 import cstr from 'wsemi/src/cstr.mjs'
 import j2o from 'wsemi/src/j2o.mjs'
 import evem from 'wsemi/src/evem.mjs'
 import evEmit from 'wsemi/src/evEmit.mjs'
 
 
-//copyTokens, 逐元素檢測token白名單(須全為非空字串, 稀疏陣列之缺漏位置亦不合), 回傳檢測當下之副本; 不合者拋固定訊息(只帶索引, 不帶值)
+//copyTokens, 逐元素檢測token白名單(須全為非空字串, 稀疏陣列之缺漏位置與存取器元素亦不合), 回傳檢測當下之副本; 不合者拋固定訊息(只帶索引, 不帶值)
 function copyTokens(tokens) {
-    let out = []
-    let iBad = -1
-    try {
-        let n = tokens.length
-        for (let i = 0; i < n; i++) {
-            let t = tokens[i]
-            if (!isestr(t)) {
-                iBad = i
-                break
-            }
-            out.push(t)
-        }
+    let r = chkValues(tokens, 'S1', 'opt.tokens')
+    if (!r.ok) {
+        throw new Error(r.msg)
     }
-    catch (err) {
-        throw new Error('invalid opt.tokens: must be a readable array')
-    }
-    if (iBad >= 0) {
-        throw new Error(`invalid opt.tokens[${iBad}]: must be a non-empty string`)
-    }
-    return out
+    return r.vs
 }
 
 
