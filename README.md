@@ -14,6 +14,7 @@ MQTT之發布訂閱伺服端、用戶端與服務調用套件
 ## 何時用 / 不適用
 - 適用:多個 Node.js 行程或主機以主題收發訊息,並自架 MQTT broker
 - 適用:需以 token 驗證連線、離線訊息補收之訊息傳遞(用戶端重啟後要補收,須固定 `clientId` 並用 QoS 1 或 2;未給 `clientId` 者為 clean session,不補收)
+- 限制:首次訂閱某主題之前發布至該主題之訊息不會送達(QoS 1、2 亦然;MQTT 之語意,非本套件之缺陷):broker 只為已訂閱該主題之 session 保存訊息,尚無訂閱即無處可存;需補收者,接收端須先以固定 `clientId` 訂閱一次(`subscribe`)後,發布端再開始發布,其後接收端離線期間之 QoS 1、2 訊息才由 broker 保存
 - 適用:以發布訂閱做跨行程之服務調用(`WPubsubClientComu`;呼叫端只收自己之回應,收不到其他呼叫端之請求與回應)
 - 適用:訊息處理完(如寫入收件匣)才向 broker 確認,處理中當掉、斷線或失敗者由 broker 重送(`WPubsubClient` 之 `opt.handleMessage`;須固定 `clientId`,訂閱用 `qos` 1,見下)
 - 不適用:瀏覽器直接連線本伺服端(伺服端只開 TCP,無 WebSocket);瀏覽器與後端之通訊請改用 `w-converws` 或 `w-comor-mqtt`(兩者各有自己之伺服端)
@@ -134,6 +135,7 @@ The server side was moved from aedes 1.2 to aedes 2.1 because 1.x has advisories
 #### `clear()` fixes (`WPubsubClient`, `WPubsubClientComu`)
 - **`clear()` now always finishes.** While the connection was down (or still being made), or when it dropped while `clear()` was waiting for unacknowledged QoS 1/2 messages, `clear()` never returned. Now it returns; a `publish()` that can no longer be confirmed rejects with `Error('Connection closed')` (before, it never settled either).
 - **`clear()` called inside an `offline` or `reconnect` listener now stops the client.** Before, the client kept reconnecting (or finished the connection it was just making).
+- **`clear()` settles calls that are still waiting for the connection, and the process can end right after it.** `subscribe`, `unsubscribe` and `publish` called while the client was offline wait for the connection for at most 201 seconds and then reject the string `'exceeded attemptNum'`. Before, `clear()` left them waiting: their promise stayed pending until that time, and the timer behind it kept the Node.js process alive for up to 201 seconds after `clear()` returned. Now `clear()` rejects them at once with the same string `'exceeded attemptNum'` (the reject value is unchanged, only the time is earlier), and a call made after `clear()` while the client is offline rejects at once with the same string (a call made after `clear()` while the connection is still up, before it has closed, does not wait for the connection and is rejected at once by mqtt.js with `Error('client disconnecting')`, as before). As with a `publish` that `clear()` abandons (`Error('Connection closed')`), a call that has no `catch` handler now ends in an unhandled rejection at `clear()`; before, it rejected 201 seconds later (or never, if the process had ended first). `WPubsubClientComu` no longer logs `subscribe topic[...] catch` for the functions it had not subscribed yet when `clear()` was called.
 
 ### Upgrade notes (server now runs on aedes 1.x)
 The server side was moved from aedes 0.51 to aedes 1.2 (0.x has unfixed security advisories, e.g. a single packet with `__proto__` or `constructor` as topic or clientId crashed the broker). The public API (`new WPubsubServer(opt)`, events, `clear()`, and the client classes) keeps its signatures; what you may need to adapt (Node.js requirement and versions are those of the section above):

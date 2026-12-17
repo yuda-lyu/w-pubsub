@@ -53,7 +53,7 @@
 ### R-CLIENT-02 `WPubsubClient` 之 `subscribe`/`unsubscribe`/`publish` 等待上線須事件驅動,不輪詢(2026-12-02 新增,ps814;承接 `sgud/feedback/feedback.md` 第 1 列)
 
 - 規則:尚未 online 時呼叫上列三者,須於 `connect` 事件上線之當下即繼續,不得受輪詢週期量化;已 online 則立即繼續(不掛監聽、不建計時器).實作為 `waitOnline`:未上線者掛一次性之**內部**事件監聽(事件名 `__online__`,不屬對外事件;worker 版僅轉發 `evNames` 所列者,故不外洩)並建一個逾時計時器;`client.on('connect')` 先 `ev.emit('__online__')` 喚醒全部等待者,再以本地 `emit('connect')`(R-EVENT-02)派發——不受對外 `connect` 監聽器之數量(含 `removeAllListeners('connect')`)與其拋錯影響.喚醒時移除監聽並清除計時器;逾時時移除監聽.
-- 逾時語意不變(原 wsemi `waitFun` 預設:最大嘗試次數 200、週期 1000 ms):持續未上線滿 201000 ms 才 reject **字串** `'exceeded attemptNum'`(不是 Error);200999 ms 時仍等待.斷線重連期間(`online` 已被 `close`/`offline`/`end` 事件設為 false)呼叫者與連線前呼叫者相同,於重連成功之 `connect` 事件繼續.`clear()` 後仍在等待者與修前相同,等到逾時才 reject(不另喚醒).
+- 逾時語意不變(原 wsemi `waitFun` 預設:最大嘗試次數 200、週期 1000 ms):持續未上線滿 201000 ms 才 reject **字串** `'exceeded attemptNum'`(不是 Error);200999 ms 時仍等待.斷線重連期間(`online` 已被 `close`/`offline`/`end` 事件設為 false)呼叫者與連線前呼叫者相同,於重連成功之 `connect` 事件繼續.`clear()` 當下仍在等待者與 `clear()` 之後才呼叫者,2026-12-17(ps1300)起改為立即 reject 同一字串(R-CLIENT-10;原為等到逾時才 reject,逾時計時器拖住行程至多 201 秒).
 - why:修前以 `waitFun` 每秒輪詢,connect 前呼叫時首次完成被量化為 1 秒之倍數(實測 connect 72 ms、`subscribe` 1056 ms;`publish` 1007 ms、`unsubscribe` 1017 ms),使時序類測試之餘裕只剩數十毫秒.修後同探測 connect 後 1~5 ms 完成.
 - 盤點:Grep `import waitFun`、`waitFun\(` 於 `src/WPubsubClient.mjs`(須 0);Grep `await waitOnline\(\)`(須 3 處:`subscribe`、`unsubscribe`、`publish`,各在動作之前);Grep `ev.emit\(keyOnline\)` 須恰 1 處且在 `emit\('connect'\)` 之前.
 - 站點:`src/WPubsubClient.mjs:214-240`(`keyOnline`、`timeWaitOnline`、`waitOnline`)、`:246`(喚醒)、`:267,293,321`(三個呼叫點).
@@ -364,7 +364,22 @@
 - 盤點:Grep `client\.end\(` 於 `src/WPubsubClient.mjs`(僅 `endClient` 內);Grep `emitBeforeReconnect\(` 於該檔(須 2:`reconnect`、`offline`);Grep `sInflight\.add\(` 與 `sInflight\.delete\(` 各須 1(`publish`).
 - 站點:`src/WPubsubClient.mjs`(`bBeforeReconnect`、`emitBeforeReconnect`、`sInflight`、`publish`、`endClient`、`clear`).
 - 測試:`test/api-clear.test.mjs`(埠 8784)T-CL-01~10;T-CL-01~09(10 個 `it`,T-CL-01 分 qos 1、2)之修前紅為 9 failing、1 passing(T-CL-03 為既有之正常行為);T-CL-10(中止清單不累積,修前無此清單)以白箱取得清單(建構期間替換全域 `Set`).
-- 刻意未改:`clear()` 時仍在等待上線之 `subscribe`／`unsubscribe`／`publish` 依 R-CLIENT-02 等到逾時(201 s)才 reject.
+- 原「刻意未改」(`clear()` 時仍在等待上線之 `subscribe`／`unsubscribe`／`publish` 等到逾時 201 s 才 reject)已於 2026-12-17(ps1300)改為立即 reject,見 R-CLIENT-10.
+
+### R-CLIENT-10 `clear()` 須了結等待上線者並清除其計時器與監聽,其後之呼叫立即 reject;`clear()` 後行程自然結束(2026-12-17 新增,ps1300)
+
+- 規則:
+  1. `waitOnline` 為未上線者建立之等待(內部事件監聽 `__online__`＋約 201 秒逾時計時器)登記於 `sWaiter`(存其 `abort`);了結(喚醒、逾時、`clear()` 中止)一律經同一個 `release`:`clearTimeout`、`ev.off`、自 `sWaiter` 移除.
+  2. `clear()`(含於 `offline`／`reconnect` 監聽器內呼叫而延後結束者,中止在 `clear()` 當下同步執行,不待延後之 `run`)逐一 `abort()` 全部等待者:`reject` 固定字串 `'exceeded attemptNum'`(`errWaitOnline`,與逾時同一值、非 Error)——不以 `unref` 代替清除,亦不使其永不了結.
+  3. `clear()` 之後才呼叫(`bCleared` 為真)者,`waitOnline` 立即 `Promise.reject(errWaitOnline)`,不掛監聽、不建計時器(用戶端不再上線;否則再次拖住行程至多 201 秒).`bCleared` 宣告於 `online` 旁(原在處理函數區段)供兩處共用.
+  4. `WPubsubClientComu` 之 `procSubscribe` 於 `bCleared` 為真時不記錄訂閱失敗(`clear()` 使尚未訂閱完之 func 之等待者 reject,其後各 func 亦立即 reject;非訂閱失敗,不得印 `subscribe topic[...] catch`).
+  5. 已上線喚醒之等待者不受 `clear()` 影響(已自 `sWaiter` 移除).
+  6. `clear()` 之後才呼叫而連線尚未關閉(`online` 仍為真,至 `close` 為止)者不屬「等待上線」:`waitOnline` 先判 `online` 而立即續行,由 mqtt.js 以 `Error('client disconnecting')` 立即 reject(不懸置、不掛計時器;修改前後相同,外審 A-1 指出文件曾寫成一律 reject 同一字串,已改為依上線狀態分述);於 `connect` 監聽器內同步 `clear()` 時,已被上線喚醒之等待者同理.
+- why:ps1300 實測(修前 HEAD):離線用戶端 `subscribe` 後 `clear()` 於 394 ms 返回,該 `subscribe` 於 201087 ms 才 reject `'exceeded attemptNum'`,行程於 201088 ms 結束;`WPubsubClientComu` 離線者 2 個計時器(收件 topic 之訂閱與第一個 func 之訂閱),曾上線後離線之 `publish` 1 個;序列執行之整套測試(使用端之 mocha)於最後一案後多活約 200 秒.其餘關閉流程之計時器(`drop` 之 `tQuiet`／`tMax`、`pmTimeout`、`client.once('close')`)與伺服端 `clear()` 實測皆於 `clear()` 後清乾淨(`process.getActiveResourcesInfo()` 無殘留 `Timeout`).
+- 行為變更(列需裁示,主控派工書明示「`clear()` 中止等待者」):修前 `clear()` 後仍在等待者等到逾時才 reject(R-CLIENT-02、R-CLIENT-09 原「刻意未改」);現改為 `clear()` 即 reject 同字串,reject 值不變、時點提前.無 `catch` 之呼叫端於 `clear()` 時得未處理之拒絕(與 R-CLIENT-09 第 2 點之 `'Connection closed'` 同).
+- 盤點(2026-12-17 實跑):Grep `sWaiter` 於 `src/WPubsubClient.mjs` 須 5 命中(註解 1、宣告 1、`release` 內 `delete` 1、`add` 1、`clear()` 內迭代 1);Grep `setTimeout\(` 於 `src/` 須 7 命中,其中程式 5 處(`waitOnline` 之逾時、`endDrop` 與 `finish` 之 `tQuiet`、`planDrop` 之 `tMax`,與 `WPubsubClientComu` 之 1 ms 脫勾)、JSDoc 範例 2 處(`WPubsubClient.mjs:277`、`WPubsubServer.mjs:96`);`WPubsubClient.mjs` 之 4 處計時器各有對應之 `clearTimeout`(`release`、`cancelDrop`、`endDrop`、`handleMessage` 內之重設),新增計時器須同時有清除之路徑;**例外**:`WPubsubClientComu` 之 1 ms 脫勾計時器(`wpc.on('message')` 內,不保存 handle、無清除路徑)——只 1 ms、不拖住行程,非本規則所指之成因;`clear()` 前 1 ms 內到達之訊息,仍會於 `clear()` 後執行其 `procFun` 與回覆(回覆之 `publish` reject,於 console 記一行),為既有行為、本輪不改(列〈已知缺口〉);Grep `errWaitOnline` 須 5 命中(宣告 1、註解 2、`waitOnline` 內 `Promise.reject` 1、`abort` 內 `reject` 1).
+- 站點:`src/WPubsubClient.mjs`(`bCleared`、`errWaitOnline`、`sWaiter`、`waitOnline`、`clear`)、`src/WPubsubClientComu.mjs`(`procSubscribe` 之 `catch`).
+- 測試:`test/api-clear-waiters.test.mjs`(埠 8786)T-CW-01~13(14 個 `it`,T-CW-10 分 qos 1、2)與 `test/tools/childClearExit.mjs`:T-CW-01(`clear()` 當下三種等待者立即 reject、監聽歸零、長計時器皆被清)、02(`clear()` 後之呼叫立即 reject、無新計時器)、03(曾上線後離線之等待者)、04(已喚醒者不受影響;其計時器被 `clearTimeout` 之次數於喚醒時為 1、其後 `clear()` 仍為 1,證已了結者自 `sWaiter` 移除,殺 mutcheck 之 `sWaiter.delete(abort)` 兩項存活)、05~08(子行程不呼叫 `process.exit`,自 RESULT 行起 5000 ms 內自然結束;離線用戶端、broker 關閉後、離線之服務調用、已連線之服務調用)、09(埠被占用之伺服端 `clear()` 即返回、自然結束)、10(首次訂閱前發布之訊息不送達之設計事實,qos 1、2)、11(已連線時 `clear()` 之後、`close` 之前才呼叫者:不懸置,mqtt.js 以 `Error('client disconnecting')` 立即 reject,不掛計時器;行為保持)、12(離線之等待者存在時於 `offline` 監聽器內呼叫 `clear()`:等待者皆立即 reject、計時器與監聽皆清、不再重連;釘住第 2 點)、13(離線之等待者於 `connect` 監聽器內同步 `clear()`:已被喚醒者由 mqtt.js reject `Error('client disconnecting')`、不懸置;行為保持).修前(HEAD 鏡像根)7 failing(T-CW-01、02、03、05、06、07、12)、7 passing(T-CW-04、08、09、10×2、11、13 為行為保持);修後 14 passing(新檔單獨於全機 CPU 滿載〔低於標準優先權之燃燒行程 8 個〕下連跑 6 次亦皆 14 passing,期間 `msExit` 之 5000 ms 與 `clearMs` 之 3000 ms 門檻未觸發).
 
 ### R-HANDLE-01 `opt.handleMessage`:處理函數了結且成功後才向 broker 確認(2026-12-16 新增,排程第 1282 項)
 
@@ -521,6 +536,7 @@
 | `api-handle-msg.test.mjs` | 8783(各案依序起 server;T-HM-11 以同 storage 重啟) | `test/_tmp/api-handle-msg/` 下各案一夾 |
 | `api-clear.test.mjs` | 8784(各案依序起 server) | `test/_tmp/api-clear/` 下各案一夾 |
 | `api-sub-limit.test.mjs` | 8785(各案依序起 server) | `test/_tmp/api-sub-limit/` 下各案一夾 |
+| `api-clear-waiters.test.mjs` | 8786(T-CW-10 依序起 server;其餘案以 `listen(0)` 取得之埠〔離線案為無人監聽、T-CW-03 與 T-CW-04 起 broker〕,`tools/childClearExit.mjs` 各子行程用 `listen(0)` 取得之埠、只綁 127.0.0.1) | `test/_tmp/api-clear-waiters/` 下各案一夾(`t03`、`t04`、`t10-1`、`t10-2`,各子行程一夾) |
 
 8766-8769 為探測腳本(`./tmp/`)保留,不入測試.
 
@@ -529,8 +545,9 @@
 | 改動 | 須跑 |
 |---|---|
 | `src/WPubsubServer.mjs`(broker、持久化、關閉、驗證) | 全部(`npm test`,約 35 秒) |
-| `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部;另 `api-comu-rpc.test.mjs`(R-CLIENT-03)、`api-pub-qos.test.mjs`(R-CLIENT-08)、`api-sub-arg.test.mjs`(R-CLIENT-07)、`api-unsub-arg.test.mjs`(R-CLIENT-06)、`api-handle-msg.test.mjs`(R-HANDLE-01)、`api-clear.test.mjs`(R-CLIENT-09) |
-| `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs`、`api-comu.test.mjs`、`api-opt.test.mjs`、`api-comu-rpc.test.mjs`、`api-listener-isolation.test.mjs`、`api-comu-iso.test.mjs`、`api-session.test.mjs`、`api-handle-msg.test.mjs`(T-HM-13) |
+| `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部;另 `api-comu-rpc.test.mjs`(R-CLIENT-03)、`api-pub-qos.test.mjs`(R-CLIENT-08)、`api-sub-arg.test.mjs`(R-CLIENT-07)、`api-unsub-arg.test.mjs`(R-CLIENT-06)、`api-handle-msg.test.mjs`(R-HANDLE-01)、`api-clear.test.mjs`(R-CLIENT-09)、`api-clear-waiters.test.mjs`(R-CLIENT-10) |
+| `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs`、`api-comu.test.mjs`、`api-opt.test.mjs`、`api-comu-rpc.test.mjs`、`api-listener-isolation.test.mjs`、`api-comu-iso.test.mjs`、`api-session.test.mjs`、`api-handle-msg.test.mjs`(T-HM-13)、`api-clear-waiters.test.mjs`(T-CW-07) |
+| `test/tools/childClearExit.mjs` | `api-clear-waiters.test.mjs` |
 | `src/chkClientId.mjs`、`src/clientInner.mjs`(2026-12-11 新)、`src/chkByteLen.mjs`(2026-12-12 新) | 全部(`WPubsubClient` 皆經之) |
 | `test/tools/childLongTopic.mjs` | `api-topic-limit.test.mjs` |
 | `test/tools/childLongToken.mjs` | `api-token-limit.test.mjs` |
@@ -632,6 +649,14 @@
 | `finish` 內重排靜止計時前之 `clearTimeout(drop.tQuiet)` | 刪除、引數 → `undefined` | 到達該行時計時器必未在走:本呼叫開始時已以同一條件撤銷,或待斷為本呼叫之失敗分支剛排定(`tQuiet` 為 `null`);同一連線上依序處理,無他呼叫可於其間重排 |
 
 - 升級 mqtt 時須重驗上表第 4、5 列(依其 `client.js` 之預設 `customHandleAcks` 與 `nextTickWork`).
+
+#### 2026-12-17(ps1300,`clear()` 與等待上線計時器,相對提交 `f16b9b2` 之改動行)
+
+- 指令:`mutcheck.mjs <套件根> --files src/WPubsubClient.mjs,src/WPubsubClientComu.mjs --test-files <13 個測試檔> --test-timeout 20000 --bail`(測試檔:`api-clear-waiters`、`api-client-online`、`api-clear`、`api-comu`、`api-comu-rpc`、`api-comu-iso`、`api-session`、`api-sub-arg`、`api-unsub-arg`、`api-pub-qos`、`api-handle-msg`、`pubsub`、`pubsub_comu`;基準 221 passing、0 failing).
+- 首輪:`killed 21/23 survived 2 timeout 0 invalid 0 base-reds 0 time 6m02s crash-only 0 lingered 6`.存活 2 項皆為 `release` 內之 `sWaiter.delete(abort)`(刪除、引數 → `undefined`):已了結之等待者若留在中止清單,`clear()` 會對其再呼叫一次 `clearTimeout`(其餘動作皆為已了結之空操作,外部不可見),故補案於 T-CW-04 以攔截之 `clearTimeout` 次數斷言(喚醒時 1 次、其後 `clear()` 仍 1 次);`--rerun <前次輸出夾> --ids M006-M007`:`killed 2/2 survived 0 timeout 0`.無等價存活.
+- `lingered 6`(M009、M014~M018):這些變異使 `abort` 不清計時器或不登記中止清單,即重現本輪所修之缺陷,測試報告已寫出而 mocha 行程被殘留之計時器拖住不結束;各由 T-CW-01 等案先殺.
+- 定稿後(外審後補 T-CW-11~13、`src` 只改 JSDoc 與註解,可變異之行數與種類不變:乾跑仍為 23 項)全範圍再跑:`killed 23/23 survived 0 timeout 0 invalid 0 base-reds 0 time 4m17s crash-only 0 lingered 6`.
+- 可重跑:`--base` 為 `f16b9b2`(本輪未提交,基準取 `HEAD` 即同);全範圍 23 項.
 
 ## 三、破壞性變更紀錄
 

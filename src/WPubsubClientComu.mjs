@@ -329,6 +329,10 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
                 //     console.log(`subscribe topic[${topic}] then`, res)
                 // })
                 .catch((err) => {
+                    //clear()後尚未訂閱完之topic(等待上線者於clear()當下被reject, 其後各topic亦立即reject)不記錄: 不再上線, 非訂閱失敗
+                    if (bCleared) {
+                        return
+                    }
                     //超長之topic不帶入記錄(固定訊息不含值), 其err即subscribe之固定訊息
                     console.log(chkByteLen(topic) ? `subscribe topic[${topic}] catch` : `subscribe topic catch`, err)
                 })

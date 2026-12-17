@@ -1,6 +1,6 @@
 {
   "name": "w-pubsub",
-  "version": "1.0.107",
+  "version": "1.0.108",
   "description": "MQTT之發布訂閱伺服端、用戶端與服務調用套件",
   "main": "dist/w-pubsub-server.umd.js",
   "engines": {
@@ -15,7 +15,7 @@
     "wsemi": "^1.9.116"
   },
   "devDependencies": {
-    "w-package-tools": "^1.1.40"
+    "w-package-tools": "^1.1.41"
   },
   "scripts": {
     "test": "mocha --parallel \"test/*.test.mjs\" --timeout 180000",
