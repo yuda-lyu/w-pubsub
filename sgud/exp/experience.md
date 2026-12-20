@@ -211,6 +211,18 @@
 - `npm i` 會一併把 lockfile 內落後之本套件版號同步,diff 多一行版號屬正常.
 - **變異測試的「只有一案擊殺」要查是否偶發**:改錯誤訊息字樣一類的變異由與之無關的案擊殺,多半是假擊殺.本輪 `T-HM-04` 以發布順序斷言 QoS 1 送達順序,而 broker 回 PUBACK 後才發布、連線內封包併發處理(`aedes/lib/client.js` `enqueue`),下一則可超車;單獨跑 30 次全綠,接在其他檔之後連跑(`--no-parallel`)14 次紅 2 次.解法:每則待接收端收到後才發下一則,斷言不變.
 
+## aedes 保留訊息串流之錯誤(2026-12-20 ps1290;aedes 2.1.0、aedes-persistence-level 9.2.0、Node 24.22.1)
+
+- **函式庫以 `stream.pipe()` 取用自家持久化之串流而不監聽來源 `error`**:`pipe` 不轉送來源之錯誤,無監聽即 `uncaughtException`.接手法是包裝「產生串流」之函數掛監聽(R-BROKER-08),不改第三方原始碼;升級 aedes 時以 `\.pipe\(` 盤點新站點.
+- **能否由遠端單獨觸發,本機隔離實測(只連 127.0.0.1)**:訂閱後即斷線 100 次、延後斷線 50 次、連發 CONNECT 與 SUBSCRIBE 後斷線 100 次、各種異常過濾式(`#` 在中段、超過 100 層、65535 長、NUL 等)、異常位元組之封包、101 層之 retain 發布與遺囑:`uncaughtException` 0、`broker-error` 0、其後照常服務.101 層之發布遭 aedes 拒收,不會寫入.故**僅靠遠端用戶端無法觸發**;觸發須有儲存層讀取失敗(紀錄損毀、他來源寫入之超層主題)或與 `clear()` 同時.
+- **持久化有壞紀錄時,修前任一授權用戶端之任一 SUBSCRIBE 即使行程結束**:以直接寫入 `retained:` 鍵之 `[0xc1]`(msgpack 保留位元組)可決定性重現,測試用之.
+- **同類之另一處**(2026-12-20 ps1290b 已處置,R-BROKER-09):`connect.js` `storeWill` 之 `delWill(client).finally(...)` 無 `catch`,實測可重現(扣住 `subscriptions:w:` 前綴之讀取,連線中 `clear()`)為 `unhandledRejection`.做閘門扣讀取時前綴要收窄:扣住全部 `subscriptions:` 會連 broker 啟動之 `loadSubscriptions` 一起扣,得到誤導之錯誤.
+- **「持久化方法回 promise 而 aedes 未接 reject」逐處核對**(2.1.0,`aedes.js`、`lib/`):只有 `storeWill` 之 `delWill` 一處未接;其餘皆以 `.then(ok, err)`、外層 `.catch` 或 `pipeline` 接住.接住的不代表安全:`_clearWills` 以 `utils.batch` 先收集 promise、整批讀完才 `Promise.all`,其中任一先行 reject 仍成 `unhandledRejection`(本套件已於 ps1290c 處置,R-BROKER-10).盤點「未接 reject」時須另查「promise 建立與掛 handler 之間有沒有非同步間隔」.
+- **以守門取代「讓第三方函式吞不吞得下」**(ps1290c):第三方之清理迴圈把多個步驟(授權、發布、保留訊息寫入)串成不可插手之 promise 時,只能在它讀取資料之入口(`streamWill`)先判定、在它呼叫之出口(`authorizePublish`、`publish`)把失敗改為回呼成功;只擋一種拒絕來源(如只擋授權)不足,發布之參數檢查與寫入是另外兩個來源.
+- **包裝回傳值**:包裝持久化方法接住 reject 時,回傳值依呼叫處實際取用與否決定(逐一 Grep 呼叫處);`delWill` 各處皆不取用,故回 `undefined`.
+- **變異存活先直跑核實**:變異使伺服端程式於測試行程內拋未捕捉例外時,mocha 平行模式可能因 `done()` 重入而整個崩潰、json 報告沒有失敗紀錄,變異工具記為存活.判「存活」前看其耗時(遠大於基準即可疑),手動套用變異直跑該測試檔,或以 `--rerun --bail`(序列)重跑.
+- **子行程才驗得到「行程不結束」**:mocha 行程自己掛有 `uncaughtException` 處理,同行程之案看不出行程會不會結束;以不掛任何處理器之子行程跑,斷言離開碼與 `RESULT` 行(`test/tools/childRetained.mjs`).
+
 ## `clear()` 後殘留之等待上線計時器(2026-12-17 ps1300;Node 24.22.1、mqtt 5.17.0、wsemi 1.9.116)
 
 - **先讀 HEAD 版與帳本,再信任務書之前提**:任務書寫「`clear()` 中止等待者」,實況是 HEAD 之 `clear()` 不喚醒等待者——promise 懸置約 201 秒才 reject,`waitOnline` 之 201000 ms 計時器同時使行程多活;而規則帳本(R-CLIENT-02、R-CLIENT-09)與本檔舊註記明文把「`clear()` 後仍在等待者等到逾時才 reject」記為刻意.處置:改為立即 reject(行為變更,R-CLIENT-10),舊註記改指向新條目,不悄悄覆寫.

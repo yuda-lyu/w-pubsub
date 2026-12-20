@@ -8,9 +8,9 @@
 		return x && x.__esModule && Object.prototype.hasOwnProperty.call(x, 'default') ? x['default'] : x;
 	}
 
-	var tempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5Nw$1 = {exports: {}};
+	var tempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNw$1 = {exports: {}};
 
-	var tempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5Nw=tempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5Nw$1.exports;var hasRequiredTempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5Nw;function requireTempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5Nw(){if(hasRequiredTempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5Nw)return tempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5Nw$1.exports;hasRequiredTempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5Nw=1;(function(module,exports){(function(global,factory){module.exports=factory(require$$0);})(tempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5Nw,function(worker_threads){function getDefaultExportFromCjs(x){return x&&x.__esModule&&Object.prototype.hasOwnProperty.call(x,'default')?x['default']:x;}var eventemitter3={exports:{}};var hasRequiredEventemitter3;function requireEventemitter3(){if(hasRequiredEventemitter3)return eventemitter3.exports;hasRequiredEventemitter3=1;(function(module){var has=Object.prototype.hasOwnProperty,prefix='~';/**
+	var tempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNw=tempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNw$1.exports;var hasRequiredTempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNw;function requireTempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNw(){if(hasRequiredTempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNw)return tempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNw$1.exports;hasRequiredTempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNw=1;(function(module,exports){(function(global,factory){module.exports=factory(require$$0);})(tempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNw,function(worker_threads){function getDefaultExportFromCjs(x){return x&&x.__esModule&&Object.prototype.hasOwnProperty.call(x,'default')?x['default']:x;}var eventemitter3={exports:{}};var hasRequiredEventemitter3;function requireEventemitter3(){if(hasRequiredEventemitter3)return eventemitter3.exports;hasRequiredEventemitter3=1;(function(module){var has=Object.prototype.hasOwnProperty,prefix='~';/**
 				     * Constructor to create a storage for our `EE` objects.
 				     * An `Events` instance is a plain object whose properties are event names.
 				     *
@@ -185,10 +185,10 @@
 	//每支產物各註冊一次(runin為both者含兩個outer而註冊兩次), 只會把與本函式庫無關之宿主錯誤重印至stdout, 數量多時並觸發MaxListenersExceededWarning;
 	//宿主未捕捉錯誤之處置屬宿主(預設由Node印出並終止); worker之致命error與非主動exit已由wrapWorker之emitFatal整批reject pending;
 	//曾註冊吞噬型uncaughtException與unhandledRejection(只印不終止, 劫持宿主錯誤語意), 其後僅留uncaughtExceptionMonitor, 皆已移除, 勿再加回
-	var ww_default=ww;return ww_default;});})(tempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5Nw$1);return tempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5Nw$1.exports;}
+	var ww_default=ww;return ww_default;});})(tempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNw$1);return tempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNw$1.exports;}
 
-	var tempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5NwExports = requireTempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5Nw();
-	var nw = /*@__PURE__*/getDefaultExportFromCjs(tempZ3tKqMwAB0DgBxQDyG6zl2Iks47f1LU5NwExports);
+	var tempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNwExports = requireTempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNw();
+	var nw = /*@__PURE__*/getDefaultExportFromCjs(tempBQVaF4SATF88HWSosoQxjVxb7I5aqicjNwExports);
 
 	return nw;
 

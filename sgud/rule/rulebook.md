@@ -96,6 +96,39 @@
 - 盤點:Grep `packet\.protocolVersion` 於 `src/WPubsubServer.mjs`(僅 `preConnect` 內:判定與改寫).
 - 測試:`test/api-sub-limit.test.mjs` T-VER-01(v5 回 code 1、v4 與 v3〔MQIsdp〕照常).
 
+### R-BROKER-08 保留訊息之讀取失敗須於本套件內接手(2026-12-20 新增,ps1290)
+
+- 規則:aedes 以 `stream.pipe()` 取用 `persistence.createRetainedStreamCombi(topics)`(`aedes/lib/handlers/subscribe.js`),不監聽來源之 `error`;故建立 broker 前包裝持久化實例之 `createRetainedStream`、`createRetainedStreamCombi`,回傳之串流掛 `error` 監聽,以 `broker-error` 交出原錯誤.該次訂閱之保留訊息中止送達,訂閱本身(SUBACK、其後之即時訊息)照常.
+- why:修前任一讀取失敗即 `uncaughtException` 使行程結束:①`clear()` 關閉資料庫時保留訊息仍在讀(`LEVEL_DATABASE_NOT_OPEN`;`broker.close()` 不等待此讀取);②持久化內有無法解碼之保留紀錄,或主題超過匹配器層數上限之紀錄,任一通過驗證之用戶端一訂閱即觸發.②之紀錄無法由遠端用戶端單獨造出(見經驗檔之實測).
+- 取捨:不採「關閉前等待進行中之讀取」或「`clear()` 時銷毀串流」——非關閉期之讀取失敗仍須錯誤監聽;等待會使 `clear()` 受全庫掃描時間左右,送達回呼永不返回時須另設逾時.代價:關閉期之讀取失敗多一則 `broker-error`.
+- 範圍:只涵蓋保留訊息串流;`delWill` 之拒絕見 R-BROKER-09.
+- 盤點:Grep `createRetainedStream` 於 `src/`(`WPubsubServer.mjs` 一處包裝迴圈);升級 aedes 時 Grep `\.pipe\(`、`createRetainedStream` 於 `node_modules/aedes/`(2.1.0:僅 `subscribe.js` 一處取用).
+- 站點:`src/WPubsubServer.mjs`,`persistenceInstance` 建立處.
+- 測試:`test/api-retained-error.test.mjs` T-RET-01~05(01~03 於子行程 `test/tools/childRetained.mjs` 執行;修前紅為子行程離開碼 1).
+
+### R-BROKER-09 刪除舊遺囑之拒絕須於本套件內接手(2026-12-20 新增,ps1290b)
+
+- 規則:aedes 2.1.0 於每個 CONNECT 以 `persistence.delWill(client).finally(...)` 刪舊遺囑(`aedes/lib/handlers/connect.js` `storeWill`)而無 `catch`;故建立 broker 前包裝持久化實例之 `delWill`,接住後以 `broker-error` 交出原錯誤並回傳 `undefined`,連線照常.成功時回傳值照原(被刪之遺囑紀錄).
+- why:修前任一 `delWill` 之拒絕即 `unhandledRejection` 使行程結束:①`clear()` 關閉資料庫時連線仍在建立(`LEVEL_DATABASE_NOT_OPEN`);②該 `clientId` 之遺囑紀錄無法解碼(`Invalid type: 0xc1`),該 id 每次連線即觸發.
+- 回傳 `undefined` 之依據:aedes 各呼叫處皆不取用 `delWill` 之回傳值(Grep `delWill\(` 於 `node_modules/aedes/`:`aedes.js` 之 `_clearWills`、`_wipeSession`、`publishWill`,`lib/client.js` 之正常斷線,`lib/handlers/connect.js` 之 `storeWill`),`undefined` 與「無舊遺囑」同.
+- 盤點:升級 aedes 時 Grep `persistence\.` 與 `\.finally\(` 於 `node_modules/aedes/aedes.js`、`node_modules/aedes/lib/`,逐一確認回傳之 promise 是否接 reject(2.1.0 僅 `connect.js` `storeWill` 之 `delWill` 一處未接);Grep `delWill` 於 `src/`(`WPubsubServer.mjs` 一處包裝).
+- 行為:CONNECT 時刪除失敗,該次未刪之舊遺囑紀錄留在 storage(本次帶遺囑者由 `putWill` 覆寫);正常斷線時刪除失敗多一則 `broker-error`(原靜默).
+- 站點:`src/WPubsubServer.mjs`,`persistenceInstance` 建立處(R-BROKER-08 包裝之後).
+- 測試:`test/api-will-error.test.mjs` T-WILL-01~05(01~03 於子行程 `test/tools/childWill.mjs` 執行;修前紅為子行程離開碼 1,04 為 `delWill` 直接拒絕).
+
+### R-BROKER-10 本伺服端發不出之遺囑不得交給 aedes 之清理,清理路徑上不得有未接住之拒絕(2026-12-20 新增,ps1290c)
+
+- 規則:
+  1. **清理端**:建立 broker 後包裝持久化實例之 `streamWill`(只由 aedes `_clearWills` 以 `for await` 取用)與 broker 之 `authorizePublish`、`publish`.清理讀到之遺囑,主題超過 `broker.maxTopicLevels` 層或以與 aedes 相同之輸入(該遺囑、`broker.clients[clientId] || null`)授權不通過(回呼給 err 或拋錯)者,移除紀錄、以 `broker-error` 回報固定訊息(`will message dropped: publish is not authorized`／`… topic has too many levels`,不帶主題與內容),不交給 aedes;通過者才交出,且 aedes 第二次授權直接放行(每筆只授權一次);其發布失敗(同步拋錯或回呼給 err)以 `broker-error` 交出原錯誤,紀錄保留到下一輪.
+  2. **CONNECT 端**:token 通過後,帶遺囑者以遺囑之副本做同一授權,不通過即以 CONNACK returnCode 5 拒絕(`connection refused: publish of the will message is not authorized`),紀錄不寫入.
+- why:aedes `_clearWills` 把清理中之 promise 收齊一批後才 `Promise.all`,批次內早到之拒絕無人接,即 `unhandledRejection` 使行程結束且紀錄不刪,每次啟動後再發作.拒絕可來自授權、發布之參數檢查與保留訊息寫入三處,故三者皆須在本套件內接住.
+- 掛點與依據(aedes 2.1.0):清理 `aedes.js` `_clearWills`／`checkAndPublish`;批次 `lib/utils.js` `batch`;CONNECT 流程 `lib/handlers/connect.js` `init`(`client._will` 於 `runSeries` 前設定)→ `authenticate`(CONNACK 碼取 `err.returnCode` 2~5,MQTT 3.1.1 之 5 為 Not authorized;MQTT 5 之對應為 `connackReasonCodes` 之 0x87,但本套件於 `preConnect` 即拒絕 MQTT 5〔R-BROKER-07〕,走不到此)→ `storeWill`.不用 `preConnect` 拒絕:該處拒絕不回 CONNACK 即斷線,且早於 token 驗證與 `client.id` 之設定.
+- CONNECT 端只用授權判定:超過層數上限之遺囑主題不拒絕連線(照常接受,清理時移除).
+- w-pubsub 無公開之 `authorizePublish` 選項,現行授權即 aedes 預設(拒絕 `$SYS/` 開頭);站點以 `broker.authorizePublish` 取授權函數,日後開放自訂授權時兩端自動跟隨.
+- 盤點:Grep `guardWillSweep|sweepWills|passWill|acceptConnect|wsSwept|kpKeep` 於 `src/`(22 處命中,皆在 `WPubsubServer.mjs`);升級 aedes 時 Grep `authorizePublish\(|streamWill\(|\.publish\(|checkAndPublish|_clearWills` 於 `node_modules/aedes/aedes.js`(2.1.0:`_clearWills` 之定義、`checkAndPublish` 之定義、`streamWill` 一處、`publishWill` 內之 `authorizePublish` 與 `publish`、`setInterval` 內之呼叫、心跳與連線事件之 `publish`),確認 `checkAndPublish` 呼叫之 `authorizePublish`、`publish`、`delWill` 三者仍經 broker／持久化實例之屬性取得;Grep `_will` 於 `lib/handlers/connect.js`,確認仍於 `authenticate` 前設定.
+- 站點:`src/WPubsubServer.mjs`(`sweepWills`、`guardWillSweep` 之呼叫於 `createBroker` 之後、`acceptConnect` 於 `authenticate` 兩個放行出口).
+- 測試:`test/api-will-sweep.test.mjs` T-SWEEP-01~06(01~03 於子行程 `test/tools/childSweep.mjs` 執行,修前紅為子行程離開碼 1;04、05 修前紅為連線成功;06 為行為保持).
+
 ## 一之二、程式規則(opt 檢測、服務調用與 console;2026-12-04 新增,ps894)
 
 ### R-OPT-01 `WPubsubServer` 之安全相關與寫入目標 opt 給了而無效即拒絕建構
@@ -508,6 +541,9 @@
 | T-CL-01~10 | 見 R-CLIENT-09(`clear()`:斷線後在途發布、等候期間斷線、已連線仍先送完、`offline`／`reconnect` 監聽器內呼叫不再重連、連線建立中、與 `handleMessage` 併用、等候訂閱確認期間斷線、中止清單不累積) | `test/api-clear.test.mjs` |
 | T-SUBMAX-01~07、T-AUTHZ-01/02、T-VER-01 | 見 R-BROKER-06(訂閱上限與授權回呼)、R-BROKER-07(MQTT 版本) | `test/api-sub-limit.test.mjs` |
 | R-PERSIST-04、05 | broker 重啟後離線之 QoS 2 依序各一次補收;已送達未確認之 QoS 1(`handleMessage` 處理中)重啟後重送,確認後自持久化移除 | `test/api-persistence.test.mjs` |
+| T-RET-01~05 | 見 R-BROKER-08(`clear()` 時讀取未完、紀錄無法解碼、無監聽者亦不結束行程、兩種串流皆交出原錯誤、保留訊息照常送達) | `test/api-retained-error.test.mjs` |
+| T-WILL-01~05 | 見 R-BROKER-09(`clear()` 時連線仍在建立、遺囑紀錄無法解碼、無監聽者亦不結束行程、回傳值、遺囑行為照舊) | `test/api-will-error.test.mjs` |
+| T-SWEEP-01~06 | 見 R-BROKER-10(清理時發不出者移除後回報、授權過者〔含恰 100 層〕照常發布、連線中用戶端之紀錄不動、使用端自訂授權〔任意主題;client 引數與 `this` 同 aedes〕、發布失敗保留到下一輪且不影響他筆刪除、CONNECT 拒絕碼 5 且不留紀錄、行為保持) | `test/api-will-sweep.test.mjs` |
 | (既有)事件序列 | server/client 事件之整體序列(`pubsub.test.mjs`)與服務調用(`pubsub_comu.test.mjs`);各含一個「broker 啟動延遲 3500 ms(持久化 setup 注入延遲)」之負載模擬變體,事件序列須不變 | `test/pubsub.test.mjs`、`test/pubsub_comu.test.mjs` |
 
 ### 埠與資料夾分配(固定,≥ 8000,各測試檔不同)
@@ -540,6 +576,12 @@
 
 8766-8769 為探測腳本(`./tmp/`)保留,不入測試.
 
+`api-retained-error.test.mjs` 用 8787(T-RET-04、05;01~03 之子行程 `tools/childRetained.mjs` 用 `listen(0)` 取得之埠、只綁 127.0.0.1),資料於 `test/_tmp/api-retained-error/` 下各案一夾.
+
+`api-will-error.test.mjs` 用 8788(T-WILL-04、05;01~03 之子行程 `tools/childWill.mjs` 用 `listen(0)` 取得之埠、只綁 127.0.0.1),資料於 `test/_tmp/api-will-error/` 下各案一夾.
+
+`api-will-sweep.test.mjs` 用 8789(T-SWEEP-04~06;01~03 之子行程 `tools/childSweep.mjs` 用 `listen(0)` 取得之埠、只綁 127.0.0.1),資料於 `test/_tmp/api-will-sweep/` 下各案一夾.
+
 ### 改動範圍 → 測試檔
 
 | 改動 | 須跑 |
@@ -548,6 +590,9 @@
 | `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部;另 `api-comu-rpc.test.mjs`(R-CLIENT-03)、`api-pub-qos.test.mjs`(R-CLIENT-08)、`api-sub-arg.test.mjs`(R-CLIENT-07)、`api-unsub-arg.test.mjs`(R-CLIENT-06)、`api-handle-msg.test.mjs`(R-HANDLE-01)、`api-clear.test.mjs`(R-CLIENT-09)、`api-clear-waiters.test.mjs`(R-CLIENT-10) |
 | `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs`、`api-comu.test.mjs`、`api-opt.test.mjs`、`api-comu-rpc.test.mjs`、`api-listener-isolation.test.mjs`、`api-comu-iso.test.mjs`、`api-session.test.mjs`、`api-handle-msg.test.mjs`(T-HM-13)、`api-clear-waiters.test.mjs`(T-CW-07) |
 | `test/tools/childClearExit.mjs` | `api-clear-waiters.test.mjs` |
+| `test/tools/childRetained.mjs` | `api-retained-error.test.mjs` |
+| `test/tools/childWill.mjs` | `api-will-error.test.mjs` |
+| `test/tools/childSweep.mjs` | `api-will-sweep.test.mjs` |
 | `src/chkClientId.mjs`、`src/clientInner.mjs`(2026-12-11 新)、`src/chkByteLen.mjs`(2026-12-12 新) | 全部(`WPubsubClient` 皆經之) |
 | `test/tools/childLongTopic.mjs` | `api-topic-limit.test.mjs` |
 | `test/tools/childLongToken.mjs` | `api-token-limit.test.mjs` |
@@ -658,6 +703,16 @@
 - 定稿後(外審後補 T-CW-11~13、`src` 只改 JSDoc 與註解,可變異之行數與種類不變:乾跑仍為 23 項)全範圍再跑:`killed 23/23 survived 0 timeout 0 invalid 0 base-reds 0 time 4m17s crash-only 0 lingered 6`.
 - 可重跑:`--base` 為 `f16b9b2`(本輪未提交,基準取 `HEAD` 即同);全範圍 23 項.
 
+#### 2026-12-20(ps1290,保留訊息串流之錯誤處理,相對提交 `6a8369f` 之改動行)
+
+- 指令:`mutcheck.mjs <套件根> --test-files test/api-retained-error.test.mjs --test-timeout 60000`(基準 5 passing);`killed 8/8 survived 0 timeout 0 invalid 0 base-reds 0`.
+
+#### 2026-12-20(ps1290c,遺囑清理端與 CONNECT 端之守門,相對提交 `6a8369f` 之改動行,含前兩輪)
+
+- 指令:`mutcheck.mjs <套件根> --files src/WPubsubServer.mjs --test-files test/api-will-sweep.test.mjs,test/api-will-error.test.mjs,test/api-retained-error.test.mjs --test-timeout 90000 --bail`(基準 16 passing);首輪 `killed 113/130 survived 17 timeout 0 invalid 0 base-reds 0`.
+- 存活 17 項:11 項屬鑑別力缺口(`kpKeep` 鍵、恰 100 層之界線、授權所得之 `client` 引數與 `this`、移除與回報之先後、清理只讀已死 broker 之紀錄、回報物件之 `returnCode`),補入 T-SWEEP-01～04 後 `--rerun` 11/11 轉被殺.
+- 等價 6 項:`resolve(false)` → `undefined`(結果只以 `!await` 取用);`delWill` 引數之 `brokerId` 移除(持久化只讀 `client.id`);授權回呼 `null` → `undefined`(`promisify` 以真偽判);`acceptConnect` 之回呼引數三項(aedes `connect.js` 以 `!err && successful` 判放行、`err` 只出現於本套件未訂閱之 aedes `clientError`).
+
 ## 三、破壞性變更紀錄
 
 - 2026-12-17(1.0.106 之後,ps1280):改用 aedes 2.1.0(原 1.2.0;修 GHSA-7rcr-g932-x8pv、GHSA-mc7q-4fqm-xcc7、GHSA-c2x5-2w4r-hm72、GHSA-pxv9-wgpm-p888),`mqtt-packet` 10;**須 Node.js ≥ 22.19**(`package.json` 之 `engines`);`WPubsubServer` 新增 `opt.maxSubscriptions`,**預設 1000**(原不限;超過者 SUBACK 128),給了而無效即拒絕建構;MQTT 5 之連線拒絕(與 1.x 之可觀察行為相同);`clear()` 於斷線中不再永不返回、`offline`／`reconnect` 監聽器內呼叫不再重連,未了結之 `publish` 以 `Error('Connection closed')` reject(原懸置);儲存格式相容(1.2.0 寫入之 LevelDB 由 2.1.0 讀出,離線之 QoS 1/2 實測送達).詳見 `README.md`〈Breaking changes (aedes 2.x and subscription limit, versions after 1.0.106)〉與 R-BROKER-06、R-BROKER-07、R-CLIENT-09.
@@ -671,3 +726,9 @@
 - 2026-12-12(1.0.102 之後,排程第 1091b 項 ps1091b,與上一項同版本):`subscribe` 之引數改只收非空字串、非空字串之陣列與 `{ 主題: { qos } }` 之一般物件(各主題之值須為一般物件且其 `qos` 為 0、1、2),第 2 引數 `qos` 於字串與陣列形式須為 0、1、2;其他(空字串、包裝字串、類陣列物件、陣列之無效項、物件之空鍵或無效之值、`null`、`undefined`、`Date`、`Map`、`Set`、類別實例等)於等待上線前 reject 固定訊息、不送出、連線不中斷(原 `''`、包裝字串、類陣列物件、含 `''` 之陣列、物件之空鍵或無效之值使連線被中斷且因 session 重送訂閱而反覆重連,`null` 與陣列之非字串項為原生 `TypeError`,其餘為 `Invalid topic empty_topic_list`).**修前可用而改拒絕者**:`qos` 為 `3`、`-1`、`1.5`、`NaN`(原靜默以 QoS 0 訂閱)、物件形式某項之值為 `null` 或 `undefined`(原改用第 2 引數為 `qos`)、類別實例形式之主題物件;`[]`、`{}`、僅有 `resubscribe` 之物件維持 mqtt.js 之 `Error('Invalid topic empty_topic_list')`.`subscribe` 之引數亦取呼叫當下之副本,各主題之選項物件亦複製一層.有效輸入之行為與協定不變.詳見 `README.md` 同節與 R-CLIENT-07.
 - 2026-12-12(1.0.102 之後,排程第 1091c 項 ps1091c,與上兩項同版本):`publish` 之第 3 引數 `qos` 改只收 0、1、2(未給或 `undefined` 為 2),其餘於等待上線前 reject `invalid qos: must be one of 0, 1, 2`、不送出、連線不中斷(原 `3`、`-1`、`1.5`、`true`、`{}`、函數、`'x'`、`'3'` 等為原生 `TypeError`;`null`、`''`、`NaN`、`false`、`0n`、`'1'`、`'2'`、`[1]`、`[2]`、`new Number(1)`、`new Number(2)`、`1n`、`2n` 靜默 resolve 並照常送出;`'0'`、`[0]`、`new Number(0)` 靜默 resolve 但封包畸形而未送達).**修前可用而改拒絕者**:後二類.有效輸入之行為與協定不變.詳見 `README.md` 同節與 R-CLIENT-08.
 - 2026-12-15(1.0.104 之後,排程第 1221 項):`WPubsubServer` 之 `opt.tokens` 含存取器元素者拒絕建構(`invalid opt.tokens[i]: must be a readable value`,不呼叫該存取器;原會呼叫並收其回傳值,拋錯者之訊息原為 `must be a readable array`).
+
+## 四、變更紀錄(非破壞性)
+
+- 2026-12-20(晚於 1.0.111,ps1290,R-BROKER-08):`WPubsubServer` 之保留訊息讀取失敗改以 `broker-error` 交出(拋出值為原錯誤),該次訂閱之保留訊息中止送達,訂閱照常;原為 `uncaughtException` 使行程結束.事件名稱、引數與公開介面不變;`broker-error` 之既有來源新增一種.`README.md`〈Fixes (server, versions after 1.0.111)〉.
+- 2026-12-20(晚於 1.0.111,ps1290c,R-BROKER-10):遺囑主題以 `$SYS/` 開頭(授權必拒)之連線改以 CONNACK returnCode 5 拒絕(原接受);storage 內發不出之遺囑於清理時移除並以 `broker-error` 通知;清理中之發布失敗改以 `broker-error` 交出、紀錄保留到下一輪(原兩者皆使行程結束).事件名稱與公開介面不變.`README.md`〈Fixes (server, versions after 1.0.111)〉.
+- 2026-12-20(晚於 1.0.111,ps1290b,R-BROKER-09):`delWill` 之拒絕改以 `broker-error` 交出(拋出值為原錯誤)並視為無舊遺囑,連線與斷線照常;原於 CONNECT 時為 `unhandledRejection` 使行程結束,正常斷線時靜默,`_clearWills` 中任一失敗中止該批(經 aedes `emit('error')`).同一事件名稱與引數.

@@ -28,6 +28,10 @@ function copyTokens(tokens) {
  *
  * 建構為同步, 內部非同步啟動 aedes broker(須Node.js 22.19以上); 埠於建構時即開始監聽, 連線待broker就緒才處理.
  * broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clear()依序關閉broker, server與LevelDB.
+ * 訂閱時讀取保留訊息失敗(資料庫於讀取中被關閉、紀錄無法解碼等)亦以'broker-error'事件通知(拋出值為原錯誤), 該次訂閱之保留訊息中止送達, 訂閱本身照常生效.
+ * 刪除舊遺囑(連線時、正常斷線時等)失敗亦以'broker-error'事件通知(拋出值為原錯誤), 連線與斷線照常進行, 該次未刪除之舊遺囑紀錄留在storage.
+ * 遺囑須通過發布授權(主題不得以'$SYS/'開頭): 不通過者連線以CONNACK returnCode 5(Not authorized)拒絕, 並以'broker-error'通知; storage內已有之必定發不出之遺囑(授權不通過或超過100層)
+ * 於遺囑清理時移除並以'broker-error'通知(訊息固定, 不帶遺囑內容); 清理中發布失敗者以'broker-error'交出原錯誤, 紀錄保留到下一輪再發布.
  * broker只接受MQTT 3.1.1(與3.1)之連線, MQTT 5之連線以CONNACK returnCode 1(Unacceptable protocol version)拒絕.
  * 每一連線可訂閱之相異topic filter數上限為opt.maxSubscriptions(預設1000, 0為不限); 超過者該filter之SUBACK回128(用戶端之subscribe()以Error reject), 同一次訂閱之其餘filter照常生效,
  * 'subscribe'事件之subscriptions含被拒者(qos為128). 已持久化之訂閱於重連還原時不受上限限制.
@@ -158,6 +162,121 @@ function WPubsubServer(opt = {}) {
     //persistenceInstance
     let persistenceInstance = aedesPersistenceLevel(db)
 
+    //保留訊息之串流掛錯誤監聽: aedes以stream.pipe()取用(lib/handlers/subscribe.js)而不監聽來源之error, 讀取失敗(clear()關閉資料庫時仍在讀、紀錄無法解碼等)
+    //即成uncaughtException使行程結束. 有監聽後該次訂閱之保留訊息中止送達, 訂閱本身照常, 錯誤以'broker-error'交出. createRetainedStream一併處理(aedes 2.1.0只用Combi)
+    for (let name of ['createRetainedStream', 'createRetainedStreamCombi']) {
+        let create = persistenceInstance[name].bind(persistenceInstance)
+        persistenceInstance[name] = (...args) => {
+            let stream = create(...args)
+            stream.on('error', (err) => {
+                emit('broker-error', err)
+            })
+            return stream
+        }
+    }
+
+    //wsSwept, 清理端已判授權通過而交給aedes之遺囑; kpKeep, 其中發布失敗而須保留紀錄者(鍵為clientId與brokerId, aedes於回呼成功後緊接以此呼叫delWill)
+    let wsSwept = new WeakSet()
+    let kpKeep = new Set()
+    let keyWill = (id, brokerId) => JSON.stringify([id, brokerId])
+
+    //delWill之拒絕接手: aedes於每個CONNECT以delWill(client).finally(...)刪舊遺囑(lib/handlers/connect.js storeWill)而無catch, 讀取失敗(clear()關閉資料庫時連線仍在建立、
+    //該clientId之遺囑紀錄無法解碼等)即成unhandledRejection使行程結束. 於此接住, 以'broker-error'交出並回傳undefined(與「無舊遺囑」同; aedes各呼叫處皆不取用回傳值), 連線照常進行
+    let delWill = persistenceInstance.delWill.bind(persistenceInstance)
+    persistenceInstance.delWill = async (...args) => {
+        try {
+            if (kpKeep.delete(keyWill(args[0].id, args[0].brokerId))) {
+                return
+            }
+            return await delWill(...args)
+        }
+        catch (err) {
+            emit('broker-error', err)
+        }
+    }
+
+    //passWill, 遺囑是否通過發布授權(與aedes發布遺囑所用之同一authorizePublish); 回呼給err或拋錯皆為不通過
+    let passWill = (broker, client, will) => new Promise((resolve) => {
+        try {
+            broker.authorizePublish(client, will, (err) => resolve(!err))
+        }
+        catch (err) {
+            resolve(false)
+        }
+    })
+
+    //sweepWills, 遺囑清理(伺服端非正常結束所遺留之紀錄)之讀取: aedes對交給它之遺囑逐筆授權與發布, 其拒絕於批次收齊前無人接(aedes.js _clearWills、lib/utils.js batch),
+    //即成unhandledRejection使行程結束且紀錄不刪, 每次啟動後再發作. 故此路徑上必定發不出者(授權不通過、超過層數上限)於此移除並回報(訊息固定, 不帶遺囑內容), 不交給aedes
+    let sweepWills = async function*(broker, wills) {
+        for await (let will of wills) {
+            let reason = ''
+            if (typeof will.topic === 'string' && will.topic.split('/').length > broker.maxTopicLevels) {
+                reason = 'topic has too many levels'
+            }
+            else if (!await passWill(broker, broker.clients[will.clientId] || null, will)) {
+                reason = 'publish is not authorized'
+            }
+            if (reason) {
+                await persistenceInstance.delWill({ id: will.clientId, brokerId: will.brokerId })
+                emit('broker-error', new Error(`will message dropped: ${reason}`))
+                continue
+            }
+            wsSwept.add(will)
+            yield will
+        }
+    }
+
+    //guardWillSweep, 包裝broker實例與持久化之遺囑清理路徑, 須於broker建立後呼叫
+    let guardWillSweep = (broker) => {
+
+        //streamWill: 只由aedes之_clearWills以for await取用, 故回傳非同步產生器即可
+        let streamWill = persistenceInstance.streamWill.bind(persistenceInstance)
+        persistenceInstance.streamWill = (brokers) => sweepWills(broker, streamWill(brokers))
+
+        //authorizePublish: 清理端已判過者直接放行, 每筆只授權一次(改寫封包之授權不重複改寫, 兩次判定不一致亦不致拒絕)
+        let authorizePublish = broker.authorizePublish
+        broker.authorizePublish = function(client, packet, callback) {
+            if (wsSwept.has(packet)) {
+                return callback(null)
+            }
+            return authorizePublish.call(this, client, packet, callback)
+        }
+
+        //publish: 清理中發布失敗(保留訊息寫入失敗、資料庫已關閉等)之拒絕同樣無人接, 改以'broker-error'交出原錯誤, 並保留紀錄供下一輪
+        let publish = broker.publish
+        broker.publish = function(...args) {
+            let [will, callback] = args //清理端之呼叫形式為publish(will, callback)
+            if (!wsSwept.has(will)) {
+                return publish.apply(this, args)
+            }
+            let fail = (err) => {
+                kpKeep.add(keyWill(will.clientId, will.brokerId))
+                emit('broker-error', err)
+                callback()
+            }
+            try {
+                return publish.call(this, will, (err) => (err ? fail(err) : callback()))
+            }
+            catch (err) {
+                fail(err)
+            }
+        }
+
+    }
+
+    //acceptConnect, token通過後之放行: 遺囑之發布授權不通過者以CONNACK returnCode 5拒絕連線, 使該紀錄不寫入storage;
+    //client._will為本次CONNECT之遺囑(aedes於authenticate前設定, lib/handlers/connect.js init), 以副本判定, 授權改寫封包者不改到寫入之紀錄
+    let acceptConnect = async (client, callback) => {
+        let will = client._will
+        if (will && !await passWill(client.broker, client, { ...will })) {
+            let err = new Error('connection refused: publish of the will message is not authorized')
+            err.returnCode = 5 // MQTT 3.1.1: "Connection Refused: not authorized"
+            emit('broker-error', err)
+            return callback(err, false)
+        }
+        return callback(null, true)
+    }
+
     //authenticate
     let authenticate = (client, username, password, callback) => {
         // console.log('authenticate', client.id, username, password)
@@ -167,7 +286,7 @@ function WPubsubServer(opt = {}) {
 
         //check
         if (stTokens.size === 0) {
-            return callback(null, true)
+            return acceptConnect(client, callback)
         }
 
         //check
@@ -183,7 +302,7 @@ function WPubsubServer(opt = {}) {
         //check
         if (stTokens.has(token)) {
             // console.log('client conn', `token[${token}]`, `client.id[${client.id}]`)
-            return callback(null, true)
+            return acceptConnect(client, callback)
         }
 
         //err
@@ -286,6 +405,9 @@ function WPubsubServer(opt = {}) {
             preConnect,
             maxSubscriptions,
         })
+
+        //遺囑清理之守門
+        guardWillSweep(broker)
 
         //客戶端連線
         broker.on('client', (client) => {
