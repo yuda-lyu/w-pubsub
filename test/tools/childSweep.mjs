@@ -14,6 +14,8 @@ import { bindLoopback, getFreePort, settle, armSafety, finish } from './childCom
 //  default: 預設授權, 遺囑含$SYS/主題、101層主題與一般主題
 //  custom: 使用端自訂授權(於aedes之authorizePublish注入)拒絕與拋錯, 另有改寫主題之授權
 //  publish-fail: 授權通過之遺囑於發布時(保留訊息寫入)先同步拋錯, 次輪reject, 第三輪成功
+//  invalid-name: 遺囑主題不是合法主題名(空字串、含#或+、非字串), 另有一般主題
+//  del-fail: 發不出之遺囑移除時(delWill)前兩次reject, 第三次成功; 同批另有發不出與一般之遺囑
 
 let scene = process.argv[2]
 let dir = process.argv[3]
@@ -22,12 +24,12 @@ let host = '127.0.0.1'
 //本檔建立之net.Server只綁127.0.0.1(測試不連外)
 bindLoopback()
 
-let obs = { scene, received: [], errors: [], calls: {}, clientSeen: {}, left: {}, sweeps: 0, keptAtError: [], removedAtReport: [], thisIsBroker: null, liveKept: null, otherLeft: null, alive: false, clearRes: null }
+let obs = { scene, received: [], errors: [], errorSweeps: [], calls: {}, clientSeen: {}, left: {}, sweeps: 0, keptAtError: [], removedAtReport: [], thisIsBroker: null, liveKept: null, otherLeft: null, alive: false, clearRes: null }
 armSafety(() => obs)
 
 let secretDeep = Array(101).fill('d').join('/')
 let edgeTopic = Array(100).fill('e').join('/') //恰為層數上限, 須照常發布
-let liveDeep = Array(101).fill('l').join('/') //連線中用戶端之超過層數遺囑, 清理不得動
+let liveDeep = Array(101).fill('l').join('/') //本伺服端(brokerId仍存活)之超過層數遺囑紀錄, 清理不得動
 let wills = {
     'default': [
         { id: 'dead-sys', topic: '$SYS/orphan-secret', payload: 'SECRET-SYS' },
@@ -43,6 +45,21 @@ let wills = {
     ],
     'publish-fail': [
         { id: 'dead-keep', topic: 'w/keep', payload: 'bye-keep', retain: true },
+    ],
+    'invalid-name': [
+        { id: 'dead-empty', topic: '', payload: 'SECRET-EMPTY' },
+        { id: 'dead-hash', topic: '#', payload: 'SECRET-HASH', retain: true },
+        { id: 'dead-plus', topic: '+', payload: 'SECRET-PLUS' },
+        { id: 'dead-tail', topic: 'a/#', payload: 'SECRET-TAIL' },
+        { id: 'dead-mid', topic: 'a/+/b', payload: 'SECRET-MID' },
+        { id: 'dead-nontopic', topic: null, payload: 'SECRET-NULL' },
+        { id: 'dead-fine', topic: 'a//b', payload: 'bye-fine' },
+    ],
+    //紀錄依鍵(clientId)序讀出, dead-deep最先: 其移除失敗時, 同批之後者仍須處理
+    'del-fail': [
+        { id: 'dead-deep', topic: secretDeep, payload: 'SECRET-DEEP' },
+        { id: 'dead-ok', topic: 'w/ok', payload: 'bye-ok' },
+        { id: 'dead-sys', topic: '$SYS/stuck-secret', payload: 'SECRET-SYS' },
     ],
 }[scene]
 
@@ -105,6 +122,18 @@ Aedes.createBroker = async(o) => {
             return r
         }
     }
+    if (scene === 'del-fail') {
+        //dead-deep之移除前兩次reject(模擬資料庫暫時寫入失敗), 其後成功; 經async實作注入, 在產品之delWill取用路徑之下
+        let origDel = ap.delWill.bind(ap)
+        let failed = 0
+        ap.delWill = async(c) => {
+            if (c.id === 'dead-deep' && failed < 2) {
+                failed++
+                throw new Error('boom-del')
+            }
+            return origDel(c)
+        }
+    }
     if (scene === 'publish-fail') {
         let origStore = b.persistence.storeRetained.bind(b.persistence)
         b.persistence.storeRetained = (packet) => {
@@ -154,6 +183,11 @@ let port = await getFreePort()
 let srv = await startServer({ port, host, storage: `${dir}/db` })
 srv.wps.on('broker-error', (err) => {
     obs.errors.push(String(err?.message))
+    obs.errorSweeps.push(obs.sweeps)
+    if (scene === 'del-fail' && err?.message === 'boom-del') {
+        //移除失敗回報之當下紀錄仍在
+        hasWill('dead-deep').then((b) => obs.keptAtError.push(b), (e) => obs.keptAtError.push(String(e?.message)))
+    }
     if (scene === 'default') {
         obs.removedAtReport.push(removedDropped)
     }
@@ -182,7 +216,8 @@ sub.on('message', (topic, payload) => obs.received.push(`${topic}=${payload.toSt
 await sub.subscribeAsync('#', { qos: 1 })
 let others = []
 if (scene === 'default') {
-    others.push(await connect('live-deep', { will: { topic: liveDeep, payload: 'bye-live-deep', qos: 1 } }))
+    //CONNECT端拒絕超過層數之遺囑, 故以持久化之API寫入本伺服端之紀錄
+    await broker.persistence.putWill({ id: 'live-deep' }, { cmd: 'publish', topic: liveDeep, payload: Buffer.from('bye-live-deep'), qos: 1, retain: false })
 }
 if (scene === 'custom') {
     others.push(await connect('live-id'))
@@ -218,6 +253,13 @@ if (scene === 'default') {
 }
 if (scene === 'publish-fail') {
     obs.otherLeft = await hasWill('own-other')
+}
+if (scene === 'invalid-name') {
+    //無效主題之遺囑帶retain者, 不得寫入保留訊息
+    obs.retained = []
+    for await (let p of broker.persistence.createRetainedStream('#')) {
+        obs.retained.push(p.topic)
+    }
 }
 
 for (let c of others) {

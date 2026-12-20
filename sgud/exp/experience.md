@@ -239,3 +239,9 @@
 - **讀碼審查者之「測試鑑別力」推論要以修前複本核實**:外審把 T-CW-04 判為「非鑑別新修正之案」(屬實,為行為保持),並依讀碼推論 T-CW-01~03、05~07 修前皆紅(屬實,與修前複本實跑之 7 failing 相符).mutcheck 存活之 `sWaiter.delete(abort)` 之可觀察點是被攔截之 `clearTimeout` 呼叫次數(已了結之等待者於 `clear()` 後不得再被清第二次),補於 T-CW-04.
 - **計時門檻類之案以負載試驗訂裕度**:子行程自然結束之門檻(RESULT 後 5000 ms、`clear()` 返回 3000 ms)對修前缺陷之 201000 ms 有 40 倍以上之餘裕;另以低於標準優先權之 CPU 燃燒行程(數量等於邏輯處理器數 8)佔滿全機,期間新檔連跑 6 次皆全綠(每次 7~8 秒).
 
+## 遺囑主題之檢查與清理端移除失敗(2026-12-20,pb1423)
+
+- **空字串之遺囑主題要手組 CONNECT 封包**:`mqtt`／`mqtt-packet` 之 `generate` 以 `!will.topic` 拒絕產生(訊息 `Invalid will topic`),用本套件或 mqtt.js 之用戶端造不出空主題案;以 `net` 直送位元組並讀 CONNACK 第 4 位元組為回碼(`test/api-will-sweep.test.mjs` 之 `rawConnect`).
+- **收嚴 CONNECT 會牽動用線上用戶端造清理端夾具之舊案**:T-SWEEP-01 之 `default` 場景原以線上用戶端帶 101 層遺囑寫入紀錄,收嚴後該用戶端連不上而子行程離開碼 1;夾具改以 `persistence.putWill`(本 broker 之紀錄)直接寫入.
+- **清理端要分辨移除成敗,不可經吞錯之包裝**:R-BROKER-09 之 `delWill` 包裝把拒絕吞掉並回 `undefined`,清理端照舊呼叫即把失敗當成功回報;改持包裝前之原函數.注入故障掛在 `persistence.asyncPersistence.delWill`(產品所持之函數經此轉呼叫).
+

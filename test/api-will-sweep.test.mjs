@@ -1,4 +1,5 @@
 import assert from 'assert'
+import net from 'net'
 import path from 'path'
 import { spawn } from 'child_process'
 import { fileURLToPath } from 'url'
@@ -7,10 +8,10 @@ import { Aedes } from 'aedes'
 import { startServer, captureBroker, getTmpDir, cleanDir, guardPm, waitEvent } from './tools/pubsubTestHelper.mjs'
 
 
-//整合測試(本機起broker與client, 不連外): 遺囑之發布授權必拒者於清理端移除並回報、於CONNECT端拒絕, 對應規則帳本R-BROKER-10
-//案號T-SWEEP-01~06
+//整合測試(本機起broker與client, 不連外): 發不出之遺囑(授權必拒、主題非合法主題名、超過層數)於清理端移除並回報、於CONNECT端拒絕, 對應規則帳本R-BROKER-10
+//案號T-SWEEP-01~10
 //
-//01~03於子行程(test/tools/childSweep.mjs, 不掛unhandledRejection處理器)執行: 修前遺囑清理之拒絕成unhandledRejection使行程結束(離開碼1), 父行程以離開碼與RESULT行斷言
+//01~03、07、08於子行程(test/tools/childSweep.mjs, 不掛unhandledRejection處理器)執行: 修前遺囑清理之拒絕成unhandledRejection使行程結束(離開碼1), 父行程以離開碼與RESULT行斷言
 const CHILD = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tools', 'childSweep.mjs')
 
 
@@ -55,6 +56,9 @@ describe('api-will-sweep', function() {
     let dropped = 'will message dropped: publish is not authorized'
     let droppedDeep = 'will message dropped: topic has too many levels'
     let refused = 'connection refused: publish of the will message is not authorized'
+    let droppedName = 'will message dropped: topic is not a valid topic name'
+    let refusedName = 'connection refused: will topic is not a valid topic name'
+    let refusedDeep = 'connection refused: will topic has too many levels'
 
     //assertNoCrash, 子行程未因未捕捉之錯誤結束, 伺服端照常收發且clear()正常返回
     let assertNoCrash = (r) => {
@@ -65,7 +69,7 @@ describe('api-will-sweep', function() {
         assert.deepStrictEqual(r.obs.clearRes, { ok: null }, 'server.clear()須正常返回')
     }
 
-    it('T-SWEEP-01 孤兒遺囑之主題為$SYS/或超過100層: 清理時移除並以固定訊息回報, 行程不結束; 授權通過者(含恰100層)照常發布並移除; 連線中用戶端之紀錄不動', async function() {
+    it('T-SWEEP-01 孤兒遺囑之主題為$SYS/或超過100層: 清理時移除並以固定訊息回報, 行程不結束; 授權通過者(含恰100層)照常發布並移除; 本伺服端之紀錄不動', async function() {
         let r = await runChild('default', `${dir}/default`)
         assertNoCrash(r)
         assert.deepStrictEqual(r.obs.left, { 'dead-sys': false, 'dead-deep': false, 'dead-ok': false, 'dead-edge': false })
@@ -116,6 +120,41 @@ describe('api-will-sweep', function() {
         return { c, code }
     }
 
+    //rawConnect, 手工組帶遺囑之CONNECT封包(mqtt.js拒絕產生空字串之遺囑主題), level為協定版本(4即MQTT 3.1.1, 3即3.1), 回傳{ code }, code為CONNACK之returnCode
+    let socks = []
+    let rawConnect = (clientId, willTopic, level = 4) => {
+        let str = (s) => {
+            let b = Buffer.from(s, 'utf8')
+            let n = Buffer.alloc(2)
+            n.writeUInt16BE(b.length)
+            return Buffer.concat([n, b])
+        }
+        //連線旗標0x8e: 使用者名稱、遺囑QoS 1、遺囑、clean; keepalive 60秒
+        let body = Buffer.concat([str(level === 3 ? 'MQIsdp' : 'MQTT'), Buffer.from([level, 0x8e, 0, 60]), str(clientId), str(willTopic), str('bye'), str(token)])
+        let len = []
+        let n = body.length
+        do {
+            let b = n % 128
+            n = Math.floor(n / 128)
+            len.push(n > 0 ? b + 128 : b)
+        } while (n > 0)
+        let sock = net.connect(port, host)
+        socks.push(sock)
+        return guardPm(new Promise((resolve, reject) => {
+            let buf = Buffer.alloc(0)
+            sock.on('data', (d) => {
+                buf = Buffer.concat([buf, d])
+                if (buf.length >= 4) {
+                    assert.strictEqual(buf[0], 0x20, 'CONNACK')
+                    resolve({ code: buf[3] })
+                }
+            })
+            sock.on('error', reject)
+            sock.on('close', () => reject(new Error(`CONNACK之前連線即關閉: ${clientId}`)))
+            sock.write(Buffer.concat([Buffer.from([0x10, ...len]), body]))
+        }), 15000, `raw connect ${clientId}`)
+    }
+
     //withServer, 起伺服端(並取得broker), 結束後關閉全部用戶端與伺服端
     let withServer = async(name, fn) => {
         let capB = captureBroker()
@@ -129,6 +168,9 @@ describe('api-will-sweep', function() {
             capB.restore()
             for (let c of clients.splice(0)) {
                 await c.endAsync(true)
+            }
+            for (let s of socks.splice(0)) {
+                s.end(Buffer.from([0xe0, 0x00])) //DISCONNECT
             }
             if (srv) {
                 await srv.wps.clear()
@@ -216,6 +258,61 @@ describe('api-will-sweep', function() {
             await guardPm(pmGot, 15000, '遺囑送達')
             assert.deepStrictEqual(got, ['k/dirty=bye-dirty'])
             assert.deepStrictEqual(brokerErrors(srv), [])
+        })
+    })
+
+    it('T-SWEEP-07 孤兒遺囑之主題非合法主題名(空字串、含#或+、非字串): 清理時移除並以固定訊息回報, 不發布也不寫入保留訊息; 一般主題照常發布', async function() {
+        let r = await runChild('invalid-name', `${dir}/name`)
+        assertNoCrash(r)
+        assert.deepStrictEqual(r.obs.left, { 'dead-empty': false, 'dead-hash': false, 'dead-plus': false, 'dead-tail': false, 'dead-mid': false, 'dead-nontopic': false, 'dead-fine': false })
+        assert.deepStrictEqual(r.obs.received, ['a//b=bye-fine'])
+        assert.deepStrictEqual(r.obs.retained, [])
+        assert.deepStrictEqual(r.obs.errors, Array(6).fill(droppedName))
+    })
+
+    it('T-SWEEP-08 清理時移除紀錄失敗: 只交出原錯誤(不回報已移除), 紀錄保留、同批其後照常處理, 之後各輪重試, 移除成功該輪才回報', async function() {
+        let r = await runChild('del-fail', `${dir}/delfail`)
+        assertNoCrash(r)
+        assert.deepStrictEqual(r.obs.errors, ['boom-del', dropped, 'boom-del', droppedDeep])
+        assert.deepStrictEqual(r.obs.errorSweeps, [1, 1, 2, 3], '每輪各一次, 第三輪移除成功')
+        assert.deepStrictEqual(r.obs.keptAtError, [true, true], '失敗回報當下紀錄仍在')
+        assert.deepStrictEqual(r.obs.received, ['w/ok=bye-ok'])
+        assert.deepStrictEqual(r.obs.left, { 'dead-deep': false, 'dead-ok': false, 'dead-sys': false })
+    })
+
+    it('T-SWEEP-09 CONNECT帶空字串或含#、+之遺囑主題(MQTT 3.1.1與3.1): CONNACK returnCode 5拒絕, 不寫入紀錄, 以broker-error回報固定訊息; 合法主題照常放行', async function() {
+        await withServer('connect-name', async(srv, broker) => {
+            //末項兼為授權不通過者, 主題名之判定先於授權
+            let bad = ['', '#', '+', 'a/#', 'a/+/b', 'a#', 'a+b', '$SYS/#']
+            for (let [i, topic] of bad.entries()) {
+                let r = await rawConnect(`c-bad${i}`, topic)
+                assert.strictEqual(r.code, 5, `topic ${JSON.stringify(topic)}`)
+                assert.strictEqual(await broker.persistence.getWill({ id: `c-bad${i}` }), undefined, `topic ${JSON.stringify(topic)}`)
+            }
+            assert.strictEqual((await rawConnect('c-bad31', '#', 3)).code, 5)
+            assert.deepStrictEqual(brokerErrors(srv), Array(bad.length + 1).fill(refusedName))
+            assert.deepStrictEqual(srv.errors.filter((e) => e.type === 'broker-error').map((e) => e.err.returnCode), Array(bad.length + 1).fill(5))
+            assert.deepStrictEqual(srv.events.filter((e) => e.type === 'client-in'), [])
+
+            let good = ['a', 'a/b', '/', 'a//b', '/a', 'a/', ' ', '$abc/x', '$SYSX', '中文/主題', Array(100).fill('g').join('/')]
+            for (let [i, topic] of good.entries()) {
+                assert.strictEqual((await rawConnect(`c-good${i}`, topic)).code, 0, `topic ${JSON.stringify(topic)}`)
+                assert.strictEqual((await broker.persistence.getWill({ id: `c-good${i}` })).topic, topic)
+            }
+            assert.strictEqual(brokerErrors(srv).length, bad.length + 1)
+        })
+    })
+
+    it('T-SWEEP-10 CONNECT帶超過100層之遺囑主題: CONNACK returnCode 5拒絕, 不寫入紀錄, 以broker-error回報固定訊息; 恰100層照常放行', async function() {
+        await withServer('connect-deep', async(srv, broker) => {
+            let deep = Array(101).fill('d').join('/')
+            assert.strictEqual((await rawConnect('c-deep', deep)).code, 5)
+            assert.strictEqual((await tryConnect('c-deep31', { protocolId: 'MQIsdp', protocolVersion: 3, ...will(deep) })).code, 5)
+            assert.strictEqual(await broker.persistence.getWill({ id: 'c-deep' }), undefined)
+            assert.strictEqual(await broker.persistence.getWill({ id: 'c-deep31' }), undefined)
+            assert.deepStrictEqual(brokerErrors(srv), [refusedDeep, refusedDeep])
+            assert.strictEqual((await tryConnect('c-edge', will(Array(100).fill('e').join('/')))).code, 0)
+            assert.deepStrictEqual(brokerErrors(srv), [refusedDeep, refusedDeep])
         })
     })
 
