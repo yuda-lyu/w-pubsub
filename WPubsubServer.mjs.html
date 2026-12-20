@@ -70,15 +70,28 @@ function copyTokens(tokens) {
 }
 
 
+//errWillTopic, 遺囑主題之判定(CONNECT端與清理端共用): 可發布回傳'', 否則回傳原因(固定字串, 不帶主題)
+//判準與aedes對一般PUBLISH者相同(lib/handlers/publish.js: 空字串、含#、含+、超過broker.maxTopicLevels層; aedes不匯出該判定), 遺囑之發布不經該處; 非字串者(僅storage內之紀錄可能)亦屬無效
+function errWillTopic(topic, maxTopicLevels) {
+    if (!isestr(topic) || topic.includes('#') || topic.includes('+')) {
+        return 'topic is not a valid topic name'
+    }
+    if (topic.split('/').length > maxTopicLevels) {
+        return 'topic has too many levels'
+    }
+    return ''
+}
+
+
 /**
  * 建立一個支援 Token 驗證與 LevelDB 持久化儲存的 MQTT Server
  *
  * 建構為同步, 內部非同步啟動 aedes broker(須Node.js 22.19以上); 埠於建構時即開始監聽, 連線待broker就緒才處理.
  * broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clear()依序關閉broker, server與LevelDB.
  * 訂閱時讀取保留訊息失敗(資料庫於讀取中被關閉、紀錄無法解碼等)亦以'broker-error'事件通知(拋出值為原錯誤), 該次訂閱之保留訊息中止送達, 訂閱本身照常生效.
- * 刪除舊遺囑(連線時、正常斷線時等)失敗亦以'broker-error'事件通知(拋出值為原錯誤), 連線與斷線照常進行, 該次未刪除之舊遺囑紀錄留在storage.
- * 遺囑須通過發布授權(主題不得以'$SYS/'開頭): 不通過者連線以CONNACK returnCode 5(Not authorized)拒絕, 並以'broker-error'通知; storage內已有之必定發不出之遺囑(授權不通過或超過100層)
- * 於遺囑清理時移除並以'broker-error'通知(訊息固定, 不帶遺囑內容); 清理中發布失敗者以'broker-error'交出原錯誤, 紀錄保留到下一輪再發布.
+ * 刪除舊遺囑(連線時、正常斷線時等)失敗亦以'broker-error'事件通知(拋出值為原錯誤), 連線與斷線照常進行; 連線時帶新遺囑者, 新遺囑以同一clientId寫入而覆寫舊紀錄, 其餘情形(連線未帶遺囑、正常斷線)未刪除之舊紀錄留在storage.
+ * 遺囑須可發布: 主題須為合法主題名(非空字串、不含'#'與'+')、至多100層且通過發布授權(不得以'$SYS/'開頭); 不合者連線以CONNACK returnCode 5(Not authorized)拒絕, 並以'broker-error'通知.
+ * storage內已有之上述發不出之遺囑, 於遺囑清理時移除並以'broker-error'通知(訊息固定, 不帶遺囑內容); 移除失敗者只以'broker-error'交出原錯誤, 紀錄保留, 之後各輪清理再移除; 清理中發布失敗者以'broker-error'交出原錯誤, 紀錄保留到下一輪再發布.
  * broker只接受MQTT 3.1.1(與3.1)之連線, MQTT 5之連線以CONNACK returnCode 1(Unacceptable protocol version)拒絕.
  * 每一連線可訂閱之相異topic filter數上限為opt.maxSubscriptions(預設1000, 0為不限); 超過者該filter之SUBACK回128(用戶端之subscribe()以Error reject), 同一次訂閱之其餘filter照常生效,
  * 'subscribe'事件之subscriptions含被拒者(qos為128). 已持久化之訂閱於重連還原時不受上限限制.
@@ -97,7 +110,7 @@ function copyTokens(tokens) {
  * @param {Array} [opt.tokens=[]] - 可接受的連線 token 列表(非空字串之陣列)；未給或空陣列則允許所有連線；給了而非非空字串之陣列(如字串、['']、[undefined])即拒絕建構；白名單與是否驗證於建構時定案, 其後改寫該陣列不影響
  * @param {Number|String} [opt.maxSubscriptions=1000] - 每一連線可訂閱之相異topic filter數上限, 非負整數(可為數字字串), 0為不限, 給了而無效即拒絕建構; WPubsubClientComu之每一連線訂閱數為funcs之數目加1(收件topic)
  * @throws {Error} opt本身非一般物件、opt.port、opt.host、opt.storage、opt.tokens或opt.maxSubscriptions給了而無效
- * @returns {Object} - Aedes broker 實例物件
+ * @returns {Object} - 傳回一個具有 `clear` 方法的事件物件(以 `on()` 監聽上列事件), `clear()` 依序關閉broker、server與LevelDB並回傳Promise
  * @example
  *
  * import w from 'wsemi'
@@ -253,18 +266,22 @@ function WPubsubServer(opt = {}) {
     })
 
     //sweepWills, 遺囑清理(伺服端非正常結束所遺留之紀錄)之讀取: aedes對交給它之遺囑逐筆授權與發布, 其拒絕於批次收齊前無人接(aedes.js _clearWills、lib/utils.js batch),
-    //即成unhandledRejection使行程結束且紀錄不刪, 每次啟動後再發作. 故此路徑上必定發不出者(授權不通過、超過層數上限)於此移除並回報(訊息固定, 不帶遺囑內容), 不交給aedes
+    //即成unhandledRejection使行程結束且紀錄不刪, 每次啟動後再發作. 故此路徑上必定發不出者(主題無效、超過層數上限、授權不通過)於此移除並回報(訊息固定, 不帶遺囑內容), 不交給aedes
     let sweepWills = async function*(broker, wills) {
         for await (let will of wills) {
-            let reason = ''
-            if (typeof will.topic === 'string' &amp;&amp; will.topic.split('/').length > broker.maxTopicLevels) {
-                reason = 'topic has too many levels'
-            }
-            else if (!await passWill(broker, broker.clients[will.clientId] || null, will)) {
+            let reason = errWillTopic(will.topic, broker.maxTopicLevels)
+            if (!reason &amp;&amp; !await passWill(broker, broker.clients[will.clientId] || null, will)) {
                 reason = 'publish is not authorized'
             }
             if (reason) {
-                await persistenceInstance.delWill({ id: will.clientId, brokerId: will.brokerId })
+                //以未包裝之delWill移除(包裝版吞錯, 分不出成敗): 失敗者紀錄仍在, 只交出原錯誤而不回報已移除, 下一輪清理再讀到、再移除
+                try {
+                    await delWill({ id: will.clientId, brokerId: will.brokerId })
+                }
+                catch (err) {
+                    emit('broker-error', err)
+                    continue
+                }
                 emit('broker-error', new Error(`will message dropped: ${reason}`))
                 continue
             }
@@ -311,15 +328,24 @@ function WPubsubServer(opt = {}) {
 
     }
 
-    //acceptConnect, token通過後之放行: 遺囑之發布授權不通過者以CONNACK returnCode 5拒絕連線, 使該紀錄不寫入storage;
-    //client._will為本次CONNECT之遺囑(aedes於authenticate前設定, lib/handlers/connect.js init), 以副本判定, 授權改寫封包者不改到寫入之紀錄
+    //acceptConnect, token通過後之放行: 遺囑之主題無效、超過層數上限或發布授權不通過者以CONNACK returnCode 5拒絕連線, 使該紀錄不寫入storage;
+    //client._will為本次CONNECT之遺囑(aedes於authenticate前設定, lib/handlers/connect.js init), 以副本做授權判定, 授權改寫封包者不改到寫入之紀錄
     let acceptConnect = async (client, callback) => {
         let will = client._will
-        if (will &amp;&amp; !await passWill(client.broker, client, { ...will })) {
-            let err = new Error('connection refused: publish of the will message is not authorized')
-            err.returnCode = 5 // MQTT 3.1.1: "Connection Refused: not authorized"
-            emit('broker-error', err)
-            return callback(err, false)
+        if (will) {
+            let reason = errWillTopic(will.topic, client.broker.maxTopicLevels)
+            if (reason) {
+                reason = `will ${reason}`
+            }
+            else if (!await passWill(client.broker, client, { ...will })) {
+                reason = 'publish of the will message is not authorized'
+            }
+            if (reason) {
+                let err = new Error(`connection refused: ${reason}`)
+                err.returnCode = 5 // MQTT 3.1.1: "Connection Refused: not authorized"
+                emit('broker-error', err)
+                return callback(err, false)
+            }
         }
         return callback(null, true)
     }
@@ -613,7 +639,7 @@ export default WPubsubServer
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Sun Dec 20 2026 17:30:17 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Sun Dec 20 2026 23:43:52 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>
