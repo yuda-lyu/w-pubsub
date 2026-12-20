@@ -17,7 +17,7 @@ MQTT之發布訂閱伺服端、用戶端與服務調用套件
 - 限制:首次訂閱某主題之前發布至該主題之訊息不會送達(QoS 1、2 亦然;MQTT 之語意,非本套件之缺陷):broker 只為已訂閱該主題之 session 保存訊息,尚無訂閱即無處可存;需補收者,接收端須先以固定 `clientId` 訂閱一次(`subscribe`)後,發布端再開始發布,其後接收端離線期間之 QoS 1、2 訊息才由 broker 保存
 - 適用:以發布訂閱做跨行程之服務調用(`WPubsubClientComu`;呼叫端只收自己之回應,收不到其他呼叫端之請求與回應)
 - 適用:訊息處理完(如寫入收件匣)才向 broker 確認,處理中當掉、斷線或失敗者由 broker 重送(`WPubsubClient` 之 `opt.handleMessage`;須固定 `clientId`,訂閱用 `qos` 1,見下)
-- 不適用:瀏覽器直接連線本伺服端(伺服端只開 TCP,無 WebSocket);瀏覽器與後端之通訊請改用 `w-converws` 或 `w-comor-mqtt`(兩者各有自己之伺服端)
+- 不適用:瀏覽器直接連線本伺服端(伺服端只開 TCP,無 WebSocket);瀏覽器與後端之通訊請改用 `w-conver-ws` 或 `w-comor-mqtt`(兩者各有自己之伺服端)
 - 不適用:要求訊息依序送達
 - 不適用:需防持 token 者讀取資料:持 token 者仍可明確訂閱讀取任何主題,含收件 topic(`wpubsub/res/<clientId>`);需防持 token 者時須待授權
 
