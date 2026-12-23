@@ -158,7 +158,7 @@ The server side was moved from aedes 0.51 to aedes 1.2 (0.x has unfixed security
 - **A broker that fails to start** (for example, `storage` is locked by another process) emits `broker-error` (connections are closed); it no longer ends the process with an unhandled error.
 - aedes 1.x defaults: `drainTimeout` 60000 ms (a client that does not drain its socket within 60 s is disconnected) and `maxInflightInbound` 1000.
 - Data written by older versions (`storage`) can be opened in place; subscriptions and offline QoS 1/2 messages are kept.
-- `aedes`, `aedes-persistence` and `aedes-persistence-level` must be upgraded together (this package declares `^2.1.0`, `^11.0.0`, `^9.2.0`); the client uses `mqtt` `^5.17.0`. With `mqtt` 5.16 a client whose CONNECT is refused (for example a wrong token) gets `error` then `close` and does not reconnect automatically.
+- `aedes`, `aedes-persistence` and `aedes-persistence-level` must be upgraded together (this package declares `^2.1.0`, `^11.0.0`, `^9.2.0`); the client uses `mqtt` `^5.18.0`. With `mqtt` 5.16 a client whose CONNECT is refused (for example a wrong token) gets `error` then `close` and does not reconnect automatically.
 
 #### Example for Server:
 > **Link:** [[dev source code](https://github.com/yuda-lyu/w-pubsub/blob/master/srv.mjs)]

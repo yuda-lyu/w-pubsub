@@ -245,3 +245,8 @@
 - **收嚴 CONNECT 會牽動用線上用戶端造清理端夾具之舊案**:T-SWEEP-01 之 `default` 場景原以線上用戶端帶 101 層遺囑寫入紀錄,收嚴後該用戶端連不上而子行程離開碼 1;夾具改以 `persistence.putWill`(本 broker 之紀錄)直接寫入.
 - **清理端要分辨移除成敗,不可經吞錯之包裝**:R-BROKER-09 之 `delWill` 包裝把拒絕吞掉並回 `undefined`,清理端照舊呼叫即把失敗當成功回報;改持包裝前之原函數.注入故障掛在 `persistence.asyncPersistence.delWill`(產品所持之函數經此轉呼叫).
 
+
+## mqtt 5.17.0 → 5.18.0(2026-12-22,主控)
+
+- 升版判斷以新舊發布包之 `build/lib` 逐檔比對為準:只改 `client.js`(逾 65535 位元組之欄位改以回呼或 `error` 回報、不再同步拋錯)、`handlers/connack.js`(重複或截斷之屬性視為協定錯誤)、`handlers/publish.js`(QoS 1 給非 0 原因碼時直接回 PUBACK);`mqtt-packet` 仍為 9.0.2,`pubrel.js`、`ack.js`、`end()`、預設 `customHandleAcks`、`nextTickWork`、keepalive 重排皆未動,故規則帳本內依賴 mqtt 內部行為之各條仍成立.
+- 修正三則公告(GHSA-8x5f-r7g6-h43w、GHSA-pvrg-p9m2-7qv5 為高,GHSA-6449-rfpg-vr59 為中);本套件原已於更早處擋下超長值.
