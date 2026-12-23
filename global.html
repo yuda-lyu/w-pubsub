@@ -563,7 +563,7 @@ QoS 2 之限制：PUBREC 於收到時即送出，訊息只存在本行程記憶�
                 </td>
             
 
-            <td class="description last"><p>是否於一般之鍵改用預設時輸出警告</p></td>
+            <td class="description last"><p>是否於一般之鍵改用預設時, 及有未宣告之選項鍵(如拼錯之鍵名)時輸出警告</p></td>
         </tr>
 
     
@@ -805,6 +805,9 @@ QoS 2 之限制：PUBREC 於收到時即送出，訊息只存在本行程記憶�
 例外（<code>maskDiagErr</code> 之限制）：<code>code</code>、<code>cause</code>、<code>errors</code> 只在類別原型之存取器上，而 <code>name</code>、<code>message</code> 與自有屬性皆無可遮之內容時，該三者之值不受檢查（<code>cause</code>、<code>errors</code> 內之 Error 仍會遮），原樣傳送。</p>
 <p><code>procFun</code> 監聽器同步拋錯時，其後之 <code>procFun</code> 監聽器不再呼叫，呼叫端收到以該拋出值為拒絕值之回覆；async 監聽器之拒絕亦同（惟其後之監聽器照呼叫）。拋錯或拒絕前 pm 已回覆者，以先前之回覆為準。
 拋出值另於本端以 <code>error</code> 事件交出（無 <code>error</code> 監聽者則以 <code>console.error</code> 輸出安全摘要）。監聽器勿回傳 <code>pm</code> 本身或其他共用之 Promise，否則其業務上之拒絕會被當成監聽器出錯而通報。</p>
+<p>提供服務者之等待有終點：收到請求而沒有任何 <code>procFun</code> 監聽器者，立即回覆拒絕值 <code>'no procFun listener'</code>；有監聽器而逾本端之 <code>opt.timeout</code>（預設 300000 毫秒，<code>0</code> 不設上限）仍未以 <code>pm</code> 回覆者，回覆拒絕值 <code>'procFun timeout'</code> 並不再等待，
+其後才了結之 <code>pm</code> 不再回覆（監聽器內之工作不會被取消）。<code>clear()</code> 時仍在等待者不再等待，亦不回覆（由呼叫端逾時了結）。</p>
+<p><code>procFun</code> 之事件物件恰為 <code>{ func, input, pm }</code>，不含呼叫者身分；<code>input</code> 內自報之身分（使用者名稱、clientId 等）任何能連線者皆可填寫，不可信，不得據以授權。</p>
 <p>通訊協定：提供者只訂閱請求 topic <code>&lt;serviceName&gt;:&lt;func&gt;</code>；呼叫端不訂閱請求 topic，只訂閱自己之收件 topic <code>wpubsub/res/&lt;clientId&gt;</code>（首次調用時才訂閱），
 請求帶 <code>replyTo</code>（呼叫端之收件 topic），提供者驗證 <code>replyTo</code>（須為 <code>wpubsub/res/</code> 之下之單一層，非空且不含 <code>+</code>、<code>#</code>、<code>/</code>）後只回覆至該處；
 <code>replyTo</code> 無效之請求不執行服務、不回覆，只於本端記錄固定詞彙 <code>invalid replyTo</code>（不含其值）。故呼叫端之間收不到彼此之請求與回應。
@@ -814,7 +817,7 @@ QoS 2 之限制：PUBREC 於收到時即送出，訊息只存在本行程記憶�
 <code>'invalid serviceName: must be a non-empty string without + or #'</code>、<code>'invalid serviceName: must be a string not starting with wpubsub/'</code>、<code>'invalid func: must be a non-empty string without + or #'</code>、
 <code>'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'</code>（以上先於任何訂閱與發布）、
 <code>'invalid input: must be serializable to JSON'</code>、<code>'invalid result: must be serializable to JSON'</code>、<code>'invalid reason: must be serializable to JSON'</code>、
-<code>'request timeout'</code>、<code>'client cleared'</code>、<code>'invalid response'</code>、<code>'connection lost'</code>；收件 topic 之訂閱或請求之發布失敗則 reject 該錯誤（訂閱失敗者不發布）。
+<code>'no procFun listener'</code>、<code>'procFun timeout'</code>（以上兩者由提供者回覆，見上）、<code>'request timeout'</code>、<code>'client cleared'</code>、<code>'invalid response'</code>、<code>'connection lost'</code>；收件 topic 之訂閱或請求之發布失敗則 reject 該錯誤（訂閱失敗者不發布）。
 <code>'invalid response'</code> 為有等待者之回應形狀不合法（<code>func</code> 非非空字串、<code>mode</code> 非 <code>output</code>，或 <code>output.state</code> 非 <code>success</code>／<code>error</code>；<code>mode:'input'</code> 之訊息會被忽略）。
 <code>'connection lost'</code> 為斷線後重連而 broker 未保留本端之 session（未指定 clientId 者必然如此）時，斷線前仍在等待之請求：其回應可能已遺失，故不再等待；
 請求可能已被執行，重送非冪等之請求前須自行確認。斷線期間才發出之請求不受影響。</p>
@@ -829,7 +832,7 @@ QoS 2 之限制：PUBREC 於收到時即送出，訊息只存在本行程記憶�
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="WPubsubClientComu.mjs.html">WPubsubClientComu.mjs</a>, <a href="WPubsubClientComu.mjs.html#line107">line 107</a>
+        <a href="WPubsubClientComu.mjs.html">WPubsubClientComu.mjs</a>, <a href="WPubsubClientComu.mjs.html#line124">line 124</a>
     </li></ul></dd>
     
 
@@ -1230,7 +1233,7 @@ await wpcB.clear()</code></pre>
                 </td>
             
 
-            <td class="description last"><p>服務調用之預設逾時毫秒數, 整數0~2147483647, 0代表不逾時, 無效者改用預設</p></td>
+            <td class="description last"><p>服務調用之預設逾時毫秒數, 亦為提供服務時等待 procFun 監聽器回覆之上限, 整數0~2147483647, 0代表不逾時, 無效者改用預設</p></td>
         </tr>
 
     
@@ -1312,6 +1315,84 @@ await wpcB.clear()</code></pre>
             
 
             <td class="description last"><p>斷線後重新連線的間隔時間（毫秒）</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>debug</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">Boolean</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                    <code>false</code>
+                
+                </td>
+            
+
+            <td class="description last"><p>是否於一般之鍵改用預設時, 及有未宣告之選項鍵(如拼錯之鍵名)時輸出警告</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>funLog</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">function</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                </td>
+            
+
+            <td class="description last"><p>警告輸出函數, 僅opt.debug為true時有作用, 未給則用console.warn</p></td>
         </tr>
 
     
@@ -1450,18 +1531,24 @@ broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clea
 storage內已有之上述發不出之遺囑, 於遺囑清理時移除並以'broker-error'通知(訊息固定, 不帶遺囑內容); 移除失敗者只以'broker-error'交出原錯誤, 紀錄保留, 之後各輪清理再移除; 清理中發布失敗者以'broker-error'交出原錯誤, 紀錄保留到下一輪再發布.
 broker只接受MQTT 3.1.1(與3.1)之連線, MQTT 5之連線以CONNACK returnCode 1(Unacceptable protocol version)拒絕.
 每一連線可訂閱之相異topic filter數上限為opt.maxSubscriptions(預設1000, 0為不限); 超過者該filter之SUBACK回128(用戶端之subscribe()以Error reject), 同一次訂閱之其餘filter照常生效,
-'subscribe'事件之subscriptions含被拒者(qos為128). 已持久化之訂閱於重連還原時不受上限限制.</p>
+'subscribe'事件之subscriptions含被拒者(qos為128). 已持久化之訂閱於重連還原時不受上限限制.
+用戶端送來之單一封包大小上限為opt.maxMessageBytes(預設104857600), 以MQTT封包之線上大小(固定標頭加其後全部)計: 恰等於上限者照收, 多1位元組即中斷該連線(MQTT 3.1.1無「訊息過大」之回覆), 不派發該訊息,
+並以'client-error'通知(訊息為'packet too large'; 連線封包因尚無clientId而不通知). 此上限適用於每一種封包, 含帶token之連線封包(CONNECT): 須大於token與clientId(及遺囑)所占之大小, 否則全部用戶端皆連不上. 伺服端送出者不受此限.
+被中斷之用戶端(含本套件之用戶端)於重連後會重送尚未確認之QoS 1、2訊息, 超過上限之訊息因而使連線反覆中斷, 直到該用戶端clear(): 上限須大於用戶端會送出之最大訊息.
+通過驗證前, 每一連線至多收取524288位元組(固定): 超過即中斷該連線, 不回覆任何封包, 亦不進行驗證.
+每一來源之連線數不設上限, 由部署端(防火牆、反向代理)限制.</p>
+<p>未給opt.tokens(或為空陣列)者允許所有連線, 並於開始監聽前固定輸出一次警告(不受opt.debug控制): opt.funLog為函數者以(標籤, { fn, reason: 'noAuthenticate' })交給它, 否則console.warn.</p>
 <p>事件監聽器(server-listen, server-error, broker-error, client-in, client-out, client-error, subscribe, publish)彼此隔離: 一個監聽器同步拋錯或其回傳之Promise被reject(如async監聽器), 其餘監聽器照呼叫, 伺服端照常運作.
 有'error'監聽者時, 拋出值以{ fun: 'listener', name, msg, args }交給它; 否則只以console.error輸出安全摘要{ errType, errCode }(不含訊息).</p>
 <p>opt須為一般物件(原型為Object.prototype或null), 只讀其自有屬性.
-各鍵(監聽埠opt.port、監聽位址opt.host、寫入目標opt.storage、安全相關opt.tokens與opt.maxSubscriptions)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於開啟資料庫與監聽.
+各鍵(監聽埠opt.port、監聽位址opt.host、寫入目標opt.storage、安全相關opt.tokens、opt.maxSubscriptions與opt.maxMessageBytes)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於開啟資料庫與監聽.
 'server-listen'事件之內容為{ port, address }, address為實際之監聽位址(net.Server之address(): { address, family, port }).</p></li></ul></dd>
     
 
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="WPubsubServer.mjs.html">WPubsubServer.mjs</a>, <a href="WPubsubServer.mjs.html#line137">line 137</a>
+        <a href="WPubsubServer.mjs.html">WPubsubServer.mjs</a>, <a href="WPubsubServer.mjs.html#line161">line 161</a>
     </li></ul></dd>
     
 
@@ -1759,7 +1846,7 @@ broker只接受MQTT 3.1.1(與3.1)之連線, MQTT 5之連線以CONNACK returnCode
                 </td>
             
 
-            <td class="description last"><p>可接受的連線 token 列表(非空字串之陣列)；未給或空陣列則允許所有連線；給了而非非空字串之陣列(如字串、['']、[undefined])即拒絕建構；白名單與是否驗證於建構時定案, 其後改寫該陣列不影響</p></td>
+            <td class="description last"><p>可接受的連線 token 列表(非空字串之陣列)；未給或空陣列則允許所有連線(啟動時固定輸出一次警告)；給了而非非空字串之陣列(如字串、['']、[undefined])即拒絕建構；白名單與是否驗證於建構時定案, 其後改寫該陣列不影響</p></td>
         </tr>
 
     
@@ -1806,6 +1893,127 @@ broker只接受MQTT 3.1.1(與3.1)之連線, MQTT 5之連線以CONNACK returnCode
         </tr>
 
     
+
+        <tr>
+            
+                <td class="name"><code>maxMessageBytes</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">Number</span>
+|
+
+<span class="param-type">String</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                    <code>104857600</code>
+                
+                </td>
+            
+
+            <td class="description last"><p>用戶端送來之單一MQTT封包大小上限(位元組, 含固定標頭), 整數1~2147483647(可為數字字串), 給了而無效即拒絕建構; 亦適用於帶token之連線封包, 須大於token與clientId所占之大小</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>debug</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">Boolean</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                    <code>false</code>
+                
+                </td>
+            
+
+            <td class="description last"><p>是否提示未宣告之選項鍵(如拼錯之鍵名), 每個鍵每行程提示一次</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>funLog</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">function</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                </td>
+            
+
+            <td class="description last"><p>提示與啟動警告之輸出函數 <code>(msg, info) =&gt; {}</code>, 未給則用console.warn; 其拋錯不影響啟動</p></td>
+        </tr>
+
+    
     </tbody>
 </table>
 
@@ -1836,7 +2044,7 @@ broker只接受MQTT 3.1.1(與3.1)之連線, MQTT 5之連線以CONNACK returnCode
 <dl>
     <dt>
         <div class="param-desc usertext">
-        <p>opt本身非一般物件、opt.port、opt.host、opt.storage、opt.tokens或opt.maxSubscriptions給了而無效</p>
+        <p>opt本身非一般物件、opt.port、opt.host、opt.storage、opt.tokens、opt.maxSubscriptions或opt.maxMessageBytes給了而無效</p>
         </div>
     </dt>
     <dd></dd>
@@ -1909,7 +2117,7 @@ broker只接受MQTT 3.1.1(與3.1)之連線, MQTT 5之連線以CONNACK returnCode
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Wed Dec 23 2026 19:49:34 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Thu Dec 24 2026 07:22:42 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>
