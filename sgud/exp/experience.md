@@ -250,3 +250,14 @@
 
 - 升版判斷以新舊發布包之 `build/lib` 逐檔比對為準:只改 `client.js`(逾 65535 位元組之欄位改以回呼或 `error` 回報、不再同步拋錯)、`handlers/connack.js`(重複或截斷之屬性視為協定錯誤)、`handlers/publish.js`(QoS 1 給非 0 原因碼時直接回 PUBACK);`mqtt-packet` 仍為 9.0.2,`pubrel.js`、`ack.js`、`end()`、預設 `customHandleAcks`、`nextTickWork`、keepalive 重排皆未動,故規則帳本內依賴 mqtt 內部行為之各條仍成立.
 - 修正三則公告(GHSA-8x5f-r7g6-h43w、GHSA-pvrg-p9m2-7qv5 為高,GHSA-6449-rfpg-vr59 為中);本套件原已於更早處擋下超長值.
+
+## 收取量上限與提供服務端之等待(2026-12-24;aedes 2.1.0、mqtt 5.18.0、wsemi 1.9.125、Node 26)
+
+- **aedes `maximumPacketSize` 之行為(實測)**:以線上大小(固定標頭加其後全部)計,恰等於上限者照收;於解出宣告長度時即判定,不待收完.MQTT 3.x 亦生效,但無對應之回覆碼,只能中斷連線.已登入者經 aedes `clientError`(本套件之 `client-error`)得 `packet too large`;CONNECT 超過者走 `connectionError`,本套件未轉發,伺服端看不到事件.
+- **超過上限之 QoS 1、2 訊息會使用戶端反覆重連**:mqtt.js 於每次重連後重送未確認之訊息,每次皆再被中斷,`publish()` 至 `clear()` 才了結.排查「反覆 `client-in`／`client-out`」時先看伺服端之 `client-error`.
+- **限制通過驗證前之收取量不能只看 `data` 事件**:aedes 以 `conn.read(null)` 取資料而非 `data` 事件,另掛 `data` 監聽會改變串流模式;改為包裝該 socket 實例之 `read` 並比對 `socket.bytesRead`,通過後 `delete socket.read` 即還原為原型之方法.
+- **`evEmit` 帶 `funSettle` 時回傳 `false` 有兩義**:沒有監聽器,或監聽器同步拋錯(此時已呼叫 `funSettle`).要判定「沒有監聽器」須兩者合看;使用端覆寫 `emit` 而不回傳值者得 `undefined`,故只認 `false`.
+- **`pmTimeout` 之計時器不 `unref`**:等待對象未了結則行程活到逾時.凡以它等使用端之 Promise 者,`clear()` 須能使該等待提早結束(本套件以 `Promise.race` 加一個由 `clear()` 了結之 Promise).
+- **轉交整份 opt 而兩層皆有 `known` 時會重複或誤報**:下層不認得上層獨有之鍵.以套件內部之 `WeakSet` 於建立期間登記該物件,下層見之即不提示;不可改以展開複本或加標記鍵,前者改變「只讀自有屬性、每鍵一次」之讀取語意,後者會改動使用端之物件.
+- **「通過驗證前」之界線是 CONNECT 收齊,不是驗證完成**:aedes 解出 CONNECT 後經 `setImmediate` 才開始驗證並停讀,其間仍讀入後續資料.任何以「驗證完成」為界之計數都會把不等 CONNACK 之合法用戶端算進去;須於 `preConnect` 即停讀.測試須含「CONNECT 與大訊息同一次送出」,且因屬時序問題,同一大小要多送幾次才看得出.
+- **限制收取量須同時限制段數**:Node 之 socket 每次讀取配一個 Buffer,1 位元組小段之實際占用約為其內容之 540 倍.

@@ -17,7 +17,7 @@ import WPubsubClient from './WPubsubClient.mjs'
 import chkTopicPub from './chkTopicPub.mjs'
 import chkByteLen from './chkByteLen.mjs'
 import chkClientId from './chkClientId.mjs'
-import clientInner from './clientInner.mjs'
+import clientInner, { keysOptClient, optForwarded } from './clientInner.mjs'
 import genReportListenerError from './genReportListenerError.mjs'
 
 
@@ -25,6 +25,16 @@ import genReportListenerError from './genReportListenerError.mjs'
 let prefixReserved = 'wpubsub/'
 let prefixInbox = 'wpubsub/res/'
 let msgSvcReserved = 'invalid serviceName: must be a string not starting with wpubsub/'
+
+
+//keysOptComu, keysOptReq, 建構之opt與reqServiceFunc之optReq所宣告之鍵(debug為true時, 其餘之鍵以固定訊息提示); opt原樣轉交WPubsubClient, 故含其全部之鍵(handleMessage另行拒絕)
+let keysOptComu = [...keysOptClient, 'timeout']
+let keysOptReq = ['timeout', 'onTrace', 'debug', 'funLog']
+
+
+//msgProcNone, msgProcTimeout, 提供服務者之固定拒絕值: 沒有任何procFun監聽器; 逾opt.timeout仍未回覆pm
+let msgProcNone = 'no procFun listener'
+let msgProcTimeout = 'procFun timeout'
 
 
 /**
@@ -39,6 +49,11 @@ let msgSvcReserved = 'invalid serviceName: must be a string not starting with wp
  * `procFun` 監聽器同步拋錯時，其後之 `procFun` 監聽器不再呼叫，呼叫端收到以該拋出值為拒絕值之回覆；async 監聽器之拒絕亦同（惟其後之監聽器照呼叫）。拋錯或拒絕前 pm 已回覆者，以先前之回覆為準。
  * 拋出值另於本端以 `error` 事件交出（無 `error` 監聽者則以 `console.error` 輸出安全摘要）。監聽器勿回傳 `pm` 本身或其他共用之 Promise，否則其業務上之拒絕會被當成監聽器出錯而通報。
  *
+ * 提供服務者之等待有終點：收到請求而沒有任何 `procFun` 監聽器者，立即回覆拒絕值 `'no procFun listener'`；有監聽器而逾本端之 `opt.timeout`（預設 300000 毫秒，`0` 不設上限）仍未以 `pm` 回覆者，回覆拒絕值 `'procFun timeout'` 並不再等待，
+ * 其後才了結之 `pm` 不再回覆（監聽器內之工作不會被取消）。`clear()` 時仍在等待者不再等待，亦不回覆（由呼叫端逾時了結）。
+ *
+ * `procFun` 之事件物件恰為 `{ func, input, pm }`，不含呼叫者身分；`input` 內自報之身分（使用者名稱、clientId 等）任何能連線者皆可填寫，不可信，不得據以授權。
+ *
  * 通訊協定：提供者只訂閱請求 topic `<serviceName>:<func>`；呼叫端不訂閱請求 topic，只訂閱自己之收件 topic `wpubsub/res/<clientId>`（首次調用時才訂閱），
  * 請求帶 `replyTo`（呼叫端之收件 topic），提供者驗證 `replyTo`（須為 `wpubsub/res/` 之下之單一層，非空且不含 `+`、`#`、`/`）後只回覆至該處；
  * `replyTo` 無效之請求不執行服務、不回覆，只於本端記錄固定詞彙 `invalid replyTo`（不含其值）。故呼叫端之間收不到彼此之請求與回應。
@@ -49,7 +64,7 @@ let msgSvcReserved = 'invalid serviceName: must be a string not starting with wp
  * `'invalid serviceName: must be a non-empty string without + or #'`、`'invalid serviceName: must be a string not starting with wpubsub/'`、`'invalid func: must be a non-empty string without + or #'`、
  * `'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'`（以上先於任何訂閱與發布）、
  * `'invalid input: must be serializable to JSON'`、`'invalid result: must be serializable to JSON'`、`'invalid reason: must be serializable to JSON'`、
- * `'request timeout'`、`'client cleared'`、`'invalid response'`、`'connection lost'`；收件 topic 之訂閱或請求之發布失敗則 reject 該錯誤（訂閱失敗者不發布）。
+ * `'no procFun listener'`、`'procFun timeout'`（以上兩者由提供者回覆，見上）、`'request timeout'`、`'client cleared'`、`'invalid response'`、`'connection lost'`；收件 topic 之訂閱或請求之發布失敗則 reject 該錯誤（訂閱失敗者不發布）。
  * `'invalid response'` 為有等待者之回應形狀不合法（`func` 非非空字串、`mode` 非 `output`，或 `output.state` 非 `success`／`error`；`mode:'input'` 之訊息會被忽略）。
  * `'connection lost'` 為斷線後重連而 broker 未保留本端之 session（未指定 clientId 者必然如此）時，斷線前仍在等待之請求：其回應可能已遺失，故不再等待；
  * 請求可能已被執行，重送非冪等之請求前須自行確認。斷線期間才發出之請求不受影響。
@@ -68,9 +83,11 @@ let msgSvcReserved = 'invalid serviceName: must be a string not starting with wp
  * @param {String} [opt.url='mqtt://localhost'] - MQTT broker 連線 URL, <協定>://<主機>, 不得帶帳密、埠、路徑、查詢或錨點
  * @param {Number|String} [opt.port=8080] - Broker 連線 port
  * @param {String} [opt.token=''] - 連線時用來驗證的 Token(亦用於遮罩拒絕值內之憑證), 字串, UTF-8 至多 65535 位元組, 給了而非字串或超長即拒絕建構
- * @param {Number|String} [opt.timeout=300000] - 服務調用之預設逾時毫秒數, 整數0~2147483647, 0代表不逾時, 無效者改用預設
+ * @param {Number|String} [opt.timeout=300000] - 服務調用之預設逾時毫秒數, 亦為提供服務時等待 procFun 監聽器回覆之上限, 整數0~2147483647, 0代表不逾時, 無效者改用預設
  * @param {String} [opt.clientId] - 指定 Client ID(非空字串, 不得含 +、# 或 /, UTF-8 至多 65523 位元組), 收件topic為 wpubsub/res/<clientId>; 若未指定則自動產生(clean session, 見WPubsubClient)
  * @param {Number|String} [opt.timeReconnect=2000] - 斷線後重新連線的間隔時間（毫秒）
+ * @param {Boolean} [opt.debug=false] - 是否於一般之鍵改用預設時, 及有未宣告之選項鍵(如拼錯之鍵名)時輸出警告
+ * @param {Function} [opt.funLog] - 警告輸出函數, 僅opt.debug為true時有作用, 未給則用console.warn
  * @throws {Error} serviceName以wpubsub/開頭, 或opt之檢測不通過(見WPubsubClient)
  * @throws {Error} 'invalid opt.handleMessage: must not be given to WPubsubClientComu' (opt.handleMessage給了, 含函數與讀取拋錯; 本類別以同一用戶端收發服務調用之請求與回應, 不收此鍵)
  * @returns {Object} - 傳回一個具有 `subscribe`、`unsubscribe`、`publish`、`reqServiceFunc`、`clear` 方法的事件物件
@@ -139,15 +156,24 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
     let bCleared = false
 
     //rd, 本層之opt讀取(先於建立WPubsubClient: 本層不收之鍵handleMessage須先拒絕; opt.timeout與opt.token於下方讀取)
-    let rd = getOptReader('w-pubsub WPubsubClientComu', opt)
+    let rd = getOptReader('w-pubsub WPubsubClientComu', opt, { known: keysOptComu })
 
     //handleMessage, 不收: opt原樣交給WPubsubClient, 服務調用之請求與回應亦經同一用戶端收訊, 給了處理函數會使內部訊息經過它、且確認時點改變; 給了(含函數, 及讀取拋錯)即拒絕建構, 先於任何連線
     if (rd.status('handleMessage') !== 'absent') {
         throw new Error('invalid opt.handleMessage: must not be given to WPubsubClientComu')
     }
 
-    //wpc
-    let wpc = new WPubsubClient(opt)
+    //wpc, opt原樣轉交: 未宣告之鍵已於上方提示, 登記於optForwarded使WPubsubClient不重複提示(建構為同步, 完成即移除; 其後同一opt直接交給WPubsubClient者照常提示)
+    let wpc = null
+    if (rd.opt === 'object') {
+        optForwarded.add(opt)
+    }
+    try {
+        wpc = new WPubsubClient(opt)
+    }
+    finally {
+        optForwarded.delete(opt)
+    }
 
     //inner, WPubsubClient之內部資訊(實際之clientId與連線狀態之掛鉤), 不屬公開介面
     let inner = clientInner.get(wpc)
@@ -312,6 +338,42 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         return { state, msg: 'invalid reason: must be serializable to JSON' }
     }
 
+    //sProcStop, 提供服務者等待中之中止用Promise, 供clear()了結: 等待上限之計時器(預設300秒)未清會使行程於clear()後多活
+    let sProcStop = new Set()
+    let STOP = {} //中止之標記(以物件識別, 不與使用端之回覆值相混)
+
+    //waitProc, 等待procFun監聽器以pm回覆並組出輸出: 至多等待本端之opt.timeout(0不設上限), 逾時回固定訊息; clear()者回null(不回覆)
+    //pm於逾時或clear()之後才了結者不再回覆, 其拒絕由race之處理者接住, 不成未處理之拒絕
+    let waitProc = async(pm, func) => {
+
+        //check, 已clear(監聽器內呼叫clear, 或clear後才輪到處理)者不等待
+        if (bCleared) {
+            pm.catch(() => {})
+            return null
+        }
+
+        let pmStop = genPm()
+        sProcStop.add(pmStop)
+        let race = Promise.race([pm, pmStop])
+        let bTimeout = false
+        let onTrace = (e) => {
+            if (e.type === 'timeout') {
+                bTimeout = true
+            }
+        }
+        try {
+            let r = await (timeoutDefault > 0 ? pmTimeout(race, timeoutDefault, { onTrace }) : race)
+            // console.log('r', r)
+            return r === STOP ? null : encodeOutput('success', r, func)
+        }
+        catch (err) {
+            return bTimeout ? { state: 'error', msg: msgProcTimeout } : encodeOutput('error', err, func)
+        }
+        finally {
+            sProcStop.delete(pmStop)
+        }
+    }
+
     //procSubscribe
     let procSubscribe = async(topics) => {
 
@@ -386,10 +448,10 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
             throw new Error(`invalid replyTo`)
         }
 
-        //core
+        //core, 交procFun監聽器處理, 回傳輸出{ state, msg }; clear()而不回覆者回傳null
         let core = async(topic, message) => {
 
-            //func
+            //func, 本服務之func名稱(由topic查得); 亦供記錄用, 不得以線上傳入之func寫入console
             let func = get(kpTopic, topic, '')
             // console.log('func', func)
 
@@ -402,43 +464,41 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
 
             //emit, 回覆型派發(wsemi evEmit, 規則帳本R-EVENT-05): 監聽器同步拋錯即中止其後之監聽器(避免對同一pm再回覆), 以該拋出值reject本次pm使遠端收到錯誤回覆;
             //回傳之Promise被reject(如async監聽器)亦以其拒絕值reject本次pm(已回覆者不受影響); 拋出值另於本端通報
-            evEmit(wpc, 'procFun', [{ func, input: inp, pm }], {
+            let bThrew = false
+            let b = evEmit(wpc, 'procFun', [{ func, input: inp, pm }], {
                 tag: tagProc,
-                funSettle: (err) => pm.reject(err),
+                funSettle: (err) => {
+                    bThrew = true
+                    pm.reject(err)
+                },
                 funError: reportProc,
             }) //不能通過pm通知處理結束, 得要再調整
 
-            //r
-            let r = await pm
-            // console.log('r', r)
+            //沒有任何監聽器: 無人會回覆pm, 立即回固定訊息(evEmit於沒有監聽器或監聽器同步拋錯時皆回傳false, 後者已呼叫funSettle)
+            if (b === false && !bThrew) {
+                return { state: 'error', msg: msgProcNone }
+            }
 
-            return r
+            return waitProc(pm, func)
         }
 
-        //funcLocal, 本服務之func名稱(由topic查得); 供記錄用, 不得以線上傳入之func寫入console
-        let funcLocal = get(kpTopic, topic, '')
+        //output
+        // console.log('procInput core...', topic, message)
+        let output = await core(topic, message)
+        // console.log('procInput core done', topic, message)
+
+        //check, 等待中已clear者不回覆
+        if (output === null) {
+            return
+        }
 
         //stmg
-        let stmg = null
-        // console.log('procInput core...', topic, message)
-        await core(topic, message)
-            .then((res) => {
-                stmg = {
-                    func,
-                    id,
-                    mode: 'output',
-                    output: encodeOutput('success', res, funcLocal),
-                }
-            })
-            .catch((err) => {
-                stmg = {
-                    func,
-                    id,
-                    mode: 'output',
-                    output: encodeOutput('error', err, funcLocal),
-                }
-            })
-        // console.log('procInput core done', topic, message)
+        let stmg = {
+            func,
+            id,
+            mode: 'output',
+            output,
+        }
 
         //publish, 回應output至請求者之收件topic
         // console.log('procInput publish...', topic, stmg)
@@ -541,7 +601,7 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
     //reqServiceFunc(serviceName, func, input, optReq = {})
     //serviceName、func: 非空字串且不含 + 或 #; input: JSON可表示之值(Error會轉一般物件)
     //optReq.timeout: 本次呼叫之逾時毫秒數(覆蓋opt.timeout, 0不逾時); optReq.onTrace: (e)=>{}, e為凍結之{type, ...}
-    //reject值: 固定字串(invalid serviceName / invalid func / invalid topic / invalid input / invalid result / invalid reason / request timeout / client cleared / invalid response / connection lost)、收件topic之訂閱或請求之發布失敗之錯誤, 或服務端之拒絕值(Error轉一般物件、遮憑證)
+    //reject值: 固定字串(invalid serviceName / invalid func / invalid topic / invalid input / invalid result / invalid reason / no procFun listener / procFun timeout / request timeout / client cleared / invalid response / connection lost)、收件topic之訂閱或請求之發布失敗之錯誤, 或服務端之拒絕值(Error轉一般物件、遮憑證)
     let reqServiceFunc = async(serviceName, func, input, optReq = {}) => {
         // console.log('reqServiceFunc...', serviceName, func, input)
 
@@ -561,7 +621,7 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         }
 
         //optReq, 每次呼叫之timeout覆蓋建構值; onTrace觀察回調
-        let rdReq = getOptReader('w-pubsub WPubsubClientComu reqServiceFunc', optReq)
+        let rdReq = getOptReader('w-pubsub WPubsubClientComu reqServiceFunc', optReq, { known: keysOptReq })
         let timeout = rdReq.int('timeout', timeoutDefault, { use: 'timer' }, 'an integer from 0 to 2147483647')
         let onTrace = rdReq('onTrace', null, isfun, 'a function', 'null')
 
@@ -642,7 +702,7 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
             })
     }
 
-    //clear, 先了結等待者再關閉client
+    //clear, 先了結等待者(呼叫端之請求, 與提供服務者等待pm回覆者)再關閉client
     let clearOrigin = wpc.clear
     let clear = async() => {
         bCleared = true
@@ -651,6 +711,9 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
             if (ispm(pm)) {
                 pm.reject('client cleared')
             }
+        }
+        for (let pmStop of sProcStop) {
+            pmStop.resolve(STOP)
         }
         return clearOrigin()
     }

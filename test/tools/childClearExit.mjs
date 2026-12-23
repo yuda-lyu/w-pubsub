@@ -2,7 +2,7 @@ import net from 'net'
 import WPubsubClient from '../../src/WPubsubClient.mjs'
 import WPubsubClientComu from '../../src/WPubsubClientComu.mjs'
 import WPubsubServer from '../../src/WPubsubServer.mjs'
-import { startServer, waitEvent } from './pubsubTestHelper.mjs'
+import { startServer, waitEvent, waitServerSubscribed } from './pubsubTestHelper.mjs'
 import { bindLoopback, getFreePort, settle } from './childCommon.mjs'
 
 
@@ -113,6 +113,32 @@ let scenes = {
         })
         await delay(300)
         obs.clearMs = (await timed(wpc.clear())).ms
+        obs.calls = await settleAll(calls)
+        await srv.wps.clear()
+    },
+
+    //提供服務者: 收到請求而監聽器不回覆(等待上限為預設300000毫秒), clear()
+    'comu-provider': async() => {
+        let port = await getFreePort()
+        let srv = await startServer({ port, host: '127.0.0.1', storage: `${dir}/db` })
+        let svc = new WPubsubClientComu('svc-cw', ['f1'], { url, port, clientId: 'cw-prov', timeReconnect: 100 })
+        let received = 0
+        let pmReceived = new Promise((resolve) => {
+            svc.on('procFun', () => {
+                received++
+                resolve()
+            })
+        })
+        await waitServerSubscribed(srv, 'cw-prov', 'svc-cw:f1')
+        let req = new WPubsubClientComu('svc-cw-req', [], { url, port, clientId: 'cw-prov-req', timeReconnect: 100 })
+        let calls = track({
+            req: req.reqServiceFunc('svc-cw', 'f1', { a: 1 }),
+        })
+        await pmReceived
+        await delay(50)
+        obs.extra = { received }
+        obs.clearMs = (await timed(svc.clear())).ms
+        await req.clear()
         obs.calls = await settleAll(calls)
         await srv.wps.clear()
     },

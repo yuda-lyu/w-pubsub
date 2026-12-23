@@ -6,11 +6,25 @@ import get from 'lodash-es/get.js'
 import isestr from 'wsemi/src/isestr.mjs'
 import iseobj from 'wsemi/src/iseobj.mjs'
 import getOptReader from 'wsemi/src/getOptReader.mjs'
+import getDiag from 'wsemi/src/getDiag.mjs'
 import chkValues from 'wsemi/src/chkValues.mjs'
 import cstr from 'wsemi/src/cstr.mjs'
 import j2o from 'wsemi/src/j2o.mjs'
 import evem from 'wsemi/src/evem.mjs'
 import evEmit from 'wsemi/src/evEmit.mjs'
+
+
+//keysOpt, 本函數宣告之opt鍵(opt.debug為true時, 其餘之鍵以固定訊息提示)
+let keysOpt = ['port', 'host', 'storage', 'tokens', 'maxSubscriptions', 'maxMessageBytes', 'debug', 'funLog']
+
+
+//maxPreAuthBytes, 通過驗證前每一連線可收取之位元組數上限(固定, 不設選項): 五個欄位(clientId、遺囑主題、遺囑內容、username、password)皆達65535位元組之CONNECT共327,699位元組, 不會誤拒合法之連線
+let maxPreAuthBytes = 524288
+
+
+//maxPreAuthReads, 通過驗證前每一連線可取得資料之次數上限(固定, 不設選項): 每次取得之資料各為一個Buffer, 以1位元組小段送出者每位元組占約540位元組記憶體, 只限位元組數不足以限制記憶體;
+//上列最大之CONNECT以536位元組分段約612次, 不會誤拒
+let maxPreAuthReads = 4096
 
 
 //copyTokens, 逐元素檢測token白名單(須全為非空字串, 稀疏陣列之缺漏位置與存取器元素亦不合), 回傳檢測當下之副本; 不合者拋固定訊息(只帶索引, 不帶值)
@@ -48,21 +62,31 @@ function errWillTopic(topic, maxTopicLevels) {
  * broker只接受MQTT 3.1.1(與3.1)之連線, MQTT 5之連線以CONNACK returnCode 1(Unacceptable protocol version)拒絕.
  * 每一連線可訂閱之相異topic filter數上限為opt.maxSubscriptions(預設1000, 0為不限); 超過者該filter之SUBACK回128(用戶端之subscribe()以Error reject), 同一次訂閱之其餘filter照常生效,
  * 'subscribe'事件之subscriptions含被拒者(qos為128). 已持久化之訂閱於重連還原時不受上限限制.
+ * 用戶端送來之單一封包大小上限為opt.maxMessageBytes(預設104857600), 以MQTT封包之線上大小(固定標頭加其後全部)計: 恰等於上限者照收, 多1位元組即中斷該連線(MQTT 3.1.1無「訊息過大」之回覆), 不派發該訊息,
+ * 並以'client-error'通知(訊息為'packet too large'; 連線封包因尚無clientId而不通知). 此上限適用於每一種封包, 含帶token之連線封包(CONNECT): 須大於token與clientId(及遺囑)所占之大小, 否則全部用戶端皆連不上. 伺服端送出者不受此限.
+ * 被中斷之用戶端(含本套件之用戶端)於重連後會重送尚未確認之QoS 1、2訊息, 超過上限之訊息因而使連線反覆中斷, 直到該用戶端clear(): 上限須大於用戶端會送出之最大訊息.
+ * 通過驗證前, 每一連線至多收取524288位元組(固定): 超過即中斷該連線, 不回覆任何封包, 亦不進行驗證.
+ * 每一來源之連線數不設上限, 由部署端(防火牆、反向代理)限制.
+ *
+ * 未給opt.tokens(或為空陣列)者允許所有連線, 並於開始監聽前固定輸出一次警告(不受opt.debug控制): opt.funLog為函數者以(標籤, { fn, reason: 'noAuthenticate' })交給它, 否則console.warn.
  *
  * 事件監聽器(server-listen, server-error, broker-error, client-in, client-out, client-error, subscribe, publish)彼此隔離: 一個監聽器同步拋錯或其回傳之Promise被reject(如async監聽器), 其餘監聽器照呼叫, 伺服端照常運作.
  * 有'error'監聽者時, 拋出值以{ fun: 'listener', name, msg, args }交給它; 否則只以console.error輸出安全摘要{ errType, errCode }(不含訊息).
  *
  * opt須為一般物件(原型為Object.prototype或null), 只讀其自有屬性.
- * 各鍵(監聽埠opt.port、監聽位址opt.host、寫入目標opt.storage、安全相關opt.tokens與opt.maxSubscriptions)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於開啟資料庫與監聽.
+ * 各鍵(監聽埠opt.port、監聽位址opt.host、寫入目標opt.storage、安全相關opt.tokens、opt.maxSubscriptions與opt.maxMessageBytes)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於開啟資料庫與監聽.
  * 'server-listen'事件之內容為{ port, address }, address為實際之監聽位址(net.Server之address(): { address, family, port }).
  *
  * @param {Object} [opt={}] - 設定參數物件
  * @param {Number|String} [opt.port=8080] - 要監聽的 TCP 連接埠, 整數1~65535(可為數字字串), 給了而無效即拒絕建構
  * @param {String} [opt.host] - 監聽位址(如'127.0.0.1'只接受本機連線), 非空字串, 給了而無效即拒絕建構; 未給(undefined、null)則監聽全部介面; 位址不存在於本機時以'server-error'事件通知
  * @param {String} [opt.storage='./_db'] - 持久化資料儲存目錄 (LevelDB 路徑), 非空字串, 給了而無效即拒絕建構
- * @param {Array} [opt.tokens=[]] - 可接受的連線 token 列表(非空字串之陣列)；未給或空陣列則允許所有連線；給了而非非空字串之陣列(如字串、['']、[undefined])即拒絕建構；白名單與是否驗證於建構時定案, 其後改寫該陣列不影響
+ * @param {Array} [opt.tokens=[]] - 可接受的連線 token 列表(非空字串之陣列)；未給或空陣列則允許所有連線(啟動時固定輸出一次警告)；給了而非非空字串之陣列(如字串、['']、[undefined])即拒絕建構；白名單與是否驗證於建構時定案, 其後改寫該陣列不影響
  * @param {Number|String} [opt.maxSubscriptions=1000] - 每一連線可訂閱之相異topic filter數上限, 非負整數(可為數字字串), 0為不限, 給了而無效即拒絕建構; WPubsubClientComu之每一連線訂閱數為funcs之數目加1(收件topic)
- * @throws {Error} opt本身非一般物件、opt.port、opt.host、opt.storage、opt.tokens或opt.maxSubscriptions給了而無效
+ * @param {Number|String} [opt.maxMessageBytes=104857600] - 用戶端送來之單一MQTT封包大小上限(位元組, 含固定標頭), 整數1~2147483647(可為數字字串), 給了而無效即拒絕建構; 亦適用於帶token之連線封包, 須大於token與clientId所占之大小
+ * @param {Boolean} [opt.debug=false] - 是否提示未宣告之選項鍵(如拼錯之鍵名), 每個鍵每行程提示一次
+ * @param {Function} [opt.funLog] - 提示與啟動警告之輸出函數 `(msg, info) => {}`, 未給則用console.warn; 其拋錯不影響啟動
+ * @throws {Error} opt本身非一般物件、opt.port、opt.host、opt.storage、opt.tokens、opt.maxSubscriptions或opt.maxMessageBytes給了而無效
  * @returns {Object} - 傳回一個具有 `clear` 方法的事件物件(以 `on()` 監聽上列事件), `clear()` 依序關閉broker、server與LevelDB並回傳Promise
  * @example
  *
@@ -139,9 +163,12 @@ function WPubsubServer(opt = {}) {
     //keyMsg
     let keyMsg = '__msg__'
 
+    //tag, 選項讀取與診斷之標籤
+    let tag = 'w-pubsub WPubsubServer'
+
     //rd, opt之讀取(opt須為一般物件、只讀自有屬性且每鍵只取一次), 全部檢測先於任何副作用(開啟資料庫、監聽)
     //各鍵皆決定服務開在何處、寫入何處或誰可連線, 以嚴格讀取, 給了而無效即拋錯拒絕建構
-    let rd = getOptReader('w-pubsub WPubsubServer', opt)
+    let rd = getOptReader(tag, opt, { known: keysOpt })
 
     //port, 監聽埠, 給了而無效即拒絕建構(改用預設會使服務開在另一埠)
     let port = rd.strictInt('port', 8080, { use: 'port' }, 'an integer from 1 to 65535')
@@ -160,13 +187,19 @@ function WPubsubServer(opt = {}) {
     //aedes預設0(不限), 單一連線可用大量filter耗盡記憶體與持久化空間(GHSA-7rcr-g932-x8pv), 本套件預設1000. 安全相關, 給了而非非負整數即拒絕建構
     let maxSubscriptions = rd.strictInt('maxSubscriptions', 1000, { min: 0 }, 'a non-negative integer')
 
+    //maxMessageBytes, 用戶端送來之單一封包大小上限(aedes之maximumPacketSize, 以線上大小計, 於固定標頭解出宣告長度時即判定, 不待收完); 安全相關, 給了而無效即拒絕建構
+    let maxMessageBytes = rd.strictInt('maxMessageBytes', 104857600, { min: 1, max: 2147483647 }, 'an integer from 1 to 2147483647')
+
+    //diag, 啟動提示之出口: opt.funLog為函數者交給它, 否則console.warn; funLog拋錯或回傳被reject皆不影響啟動
+    let diag = getDiag({ funLog: rd.read('funLog') }, { safeKeys: ['fn', 'reason'] })
+
     //ev
     let ev = evem()
 
     //emit, 對外事件一律由此派發(wsemi evEmit): 逐一呼叫監聽器, 一個監聽器同步拋錯或其回傳之Promise被reject, 不影響其後之監聽器與broker、server之處理;
     //伺服端無error事件之契約, 出錯之通報用evEmit之預設(有error監聽者則emit('error', {fun:'listener', name, msg, args}), 否則診斷出口)
     let emit = (name, ...args) => {
-        evEmit(ev, name, args, { tag: 'w-pubsub WPubsubServer' })
+        evEmit(ev, name, args, { tag })
     }
 
     //db
@@ -281,6 +314,31 @@ function WPubsubServer(opt = {}) {
 
     }
 
+    //guardPreAuth, 通過驗證前之收取量上限: aedes以conn.read()取資料, 於此以socket累計收到之位元組數與取得資料之次數判定, 超過即中斷(不回覆封包), 該段資料不交給aedes解析
+    let guardPreAuth = (socket) => {
+        let read = socket.read
+        let n = 0
+        let refuse = () => {
+            socket.destroy()
+            return null
+        }
+        socket.read = function(...args) {
+            if (socket.bytesRead > maxPreAuthBytes) {
+                return refuse()
+            }
+            let b = read.apply(this, args)
+            if (b !== null) {
+                n++
+            }
+            return n > maxPreAuthReads ? refuse() : b
+        }
+    }
+
+    //releasePreAuth, 通過驗證後解除(移除實例上之包裝, 還原為原型之read), 其後之大小由maxMessageBytes限制
+    let releasePreAuth = (socket) => {
+        delete socket.read
+    }
+
     //acceptConnect, token通過後之放行: 遺囑之主題無效、超過層數上限或發布授權不通過者以CONNACK returnCode 5拒絕連線, 使該紀錄不寫入storage;
     //client._will為本次CONNECT之遺囑(aedes於authenticate前設定, lib/handlers/connect.js init), 以副本做授權判定, 授權改寫封包者不改到寫入之紀錄
     let acceptConnect = async (client, callback) => {
@@ -300,6 +358,7 @@ function WPubsubServer(opt = {}) {
                 return callback(err, false)
             }
         }
+        releasePreAuth(client.conn)
         return callback(null, true)
     }
 
@@ -409,6 +468,9 @@ function WPubsubServer(opt = {}) {
     //preConnect
     let preConnect = (client, packet, callback) => {
         protectDedupe(client)
+        //CONNECT已收齊, 於驗證完成前不再讀取(驗證通過後由aedes續讀): 不等CONNACK即接著送訊息之用戶端, 其後之資料不得計入通過驗證前之上限;
+        //aedes自身於開始驗證時才停讀, 解出CONNECT至該時之間仍會讀入
+        client.pause()
         //MQTT 5: 本broker只提供MQTT 3.1.1(與3.1); aedes 2.x起接受v5, 而持久化層不保留v5之屬性, 本套件之用戶端亦只用3.1.1.
         //aedes於preConnect拒絕即不回CONNACK地斷線, 於authenticate拒絕只得Not authorized(135); 改寫版本號使aedes以
         //「不支援之協定版本」(CONNACK returnCode 1, 與aedes 1.x相同)拒絕之
@@ -430,6 +492,7 @@ function WPubsubServer(opt = {}) {
             authenticate,
             preConnect,
             maxSubscriptions,
+            maximumPacketSize: maxMessageBytes,
         })
 
         //遺囑清理之守門
@@ -499,6 +562,7 @@ function WPubsubServer(opt = {}) {
     let server = net.createServer({ pauseOnConnect: true }, (socket) => {
         pmStart.then(() => {
             if (broker && !broker.closed) {
+                guardPreAuth(socket)
                 broker.handle(socket)
             }
             else {
@@ -514,6 +578,11 @@ function WPubsubServer(opt = {}) {
         // console.error('Server error:', err)
         emit('server-error', err) // 也可以轉發出去
     })
+
+    //未給tokens(或為空陣列)者任何能連線者皆可使用: 全部檢測通過後、開始監聽前固定提示一次, 不受opt.debug控制
+    if (stTokens.size === 0) {
+        diag(`[${tag}] no verification is set, anyone who can connect can use this service; set opt.tokens to require it`, { fn: tag, reason: 'noAuthenticate' }, undefined, 'warn')
+    }
 
     //listen, 有給host者只在該位址監聽; server-listen另帶實際之監聽位址
     let onListen = () => {

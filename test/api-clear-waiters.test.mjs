@@ -15,7 +15,7 @@ import {
 
 
 //整合測試(本機起broker與client, 不連外): clear()與等待上線者(subscribe、unsubscribe、publish於離線期間之等待), 對應規則帳本R-CLIENT-02、R-CLIENT-10
-//案號T-CW-01~13
+//案號T-CW-01~14
 //
 //背景: 等待上線者掛一個約201秒之逾時計時器; clear()不了結等待者, 計時器亦不清, 行程於clear()後多活約201秒(逾時才reject)
 //規格: clear()當下仍在等待者與clear()之後才呼叫者, 皆立即reject固定字串'exceeded attemptNum'(值同逾時), 移除等待監聽與逾時計時器; clear()後行程自然結束
@@ -295,6 +295,13 @@ describe('api-clear-waiters', function() {
     it('T-CW-08: 已連線之服務調用用戶端有請求進行中(預設逾時300000ms)時clear(), 行程自然結束(行為保持)', async function() {
         let r = await runChild('comu-online')
         assertExit(r)
+        assert.strict.deepStrictEqual(r.obs.calls, { req: { err: 'client cleared' } })
+    })
+
+    it('T-CW-14: 提供服務者有請求等待procFun回覆(預設上限300000ms)時clear(), 行程自然結束', async function() {
+        let r = await runChild('comu-provider')
+        assertExit(r)
+        assert.strict.deepStrictEqual(r.obs.extra, { received: 1 })
         assert.strict.deepStrictEqual(r.obs.calls, { req: { err: 'client cleared' } })
     })
 

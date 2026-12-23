@@ -707,7 +707,8 @@ describe('api-listener-isolation', function() {
         assert.ok(errs[0] === boom)
     })
 
-    it('R-EVENT-05e: 沒有procFun監聽器時行為不變(服務端不回覆, 由呼叫端逾時), 不通報任何錯誤', async function() {
+    //原為「不回覆, 由呼叫端逾時」, 依裁定改為立即回覆固定訊息(R-COMU-09; 逾時與clear之案見api-comu-wait.test.mjs)
+    it('R-EVENT-05e: 沒有procFun監聽器時, 遠端立即收到固定訊息之錯誤回覆(非逾時), 本端不通報任何錯誤', async function() {
         let errs = []
         let svc = await startService('svc-05ee', (s) => {
             s.on('error', (err) => errs.push(err))
@@ -716,14 +717,14 @@ describe('api-listener-isolation', function() {
         let cap = captureError()
         let r = null
         try {
-            r = await settle(req.reqServiceFunc('svc-05ee', 'f', {}, { timeout: 600 }))
+            r = await settle(req.reqServiceFunc('svc-05ee', 'f', {}, { timeout: 8000 }))
         }
         finally {
             cap.restore()
             await req.clear()
             await svc.clear()
         }
-        assert.strict.deepStrictEqual(r, { err: 'request timeout' })
+        assert.strict.deepStrictEqual(r, { err: 'no procFun listener' })
         assert.strict.deepStrictEqual(errs, [])
         assert.strict.deepStrictEqual(cap.calls, [])
     })

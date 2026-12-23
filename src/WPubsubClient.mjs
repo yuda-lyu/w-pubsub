@@ -15,7 +15,7 @@ import genPm from 'wsemi/src/genPm.mjs'
 import chkTopicPub from './chkTopicPub.mjs'
 import chkByteLen from './chkByteLen.mjs'
 import chkClientId from './chkClientId.mjs'
-import clientInner from './clientInner.mjs'
+import clientInner, { keysOptClient, optForwarded } from './clientInner.mjs'
 import genReportListenerError from './genReportListenerError.mjs'
 
 
@@ -200,7 +200,7 @@ function errSubQos(topic, qos) {
  * @param {String} [opt.token=''] - 連線時用來驗證的 Token, 字串(空字串代表不帶憑證), UTF-8 至多 65535 位元組(MQTT 字串欄位長度上限), 給了而非字串或超長即拒絕建構(訊息固定, 不含 token)
  * @param {String} [opt.clientId] - 指定 Client ID(非空字串, 不得含 +、# 或 /, UTF-8 至多 65523 位元組), 給了而無效即拒絕建構; 未給(undefined、null)則自動產生(cl- 開頭)並以 clean session 連線
  * @param {Number|String} [opt.timeReconnect=2000] - 斷線後重新連線的間隔時間（毫秒）, 整數1~2147483647, 無效者改用預設 2000
- * @param {Boolean} [opt.debug=false] - 是否於一般之鍵改用預設時輸出警告
+ * @param {Boolean} [opt.debug=false] - 是否於一般之鍵改用預設時, 及有未宣告之選項鍵(如拼錯之鍵名)時輸出警告
  * @param {Function} [opt.funLog] - 警告輸出函數, 僅opt.debug為true時有作用, 未給則用console.warn
  * @param {Function} [opt.handleMessage] - 訊息之處理函數 `({ topic, message }) => any`（可為 async）, 了結且成功後才向 broker 確認; 須搭配opt.clientId; 給了而無效即拒絕建構; 未給(undefined、null)則收到即確認
  * @throws {Error} opt本身非一般物件、opt.url、opt.port、opt.token或opt.clientId給了而無效
@@ -309,7 +309,8 @@ function WPubsubClient(opt = {}) {
 
     //rd, opt之讀取(opt須為一般物件、只讀自有屬性且每鍵只取一次), 全部檢測先於任何副作用(連線)
     //一般之鍵給了而無效即改用預設; 連線目標(url, port)與憑證(token)以嚴格讀取, 給了而無效即拋錯拒絕建構
-    let rd = getOptReader('w-pubsub WPubsubClient', opt)
+    //由WPubsubClientComu轉交者(optForwarded), 未宣告之鍵已於該層提示
+    let rd = getOptReader('w-pubsub WPubsubClient', opt, optForwarded.has(opt) ? {} : { known: keysOptClient })
 
     //url, 連線目標, 給了而無效即拒絕建構(改用預設會使憑證與訊息靜默送往localhost)
     let url = rd.strict('url', 'mqtt://localhost', isestr, 'a non-empty string')

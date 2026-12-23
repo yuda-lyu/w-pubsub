@@ -1192,7 +1192,7 @@ describe('api-comu-rpc', function() {
             else {
                 pm.reject(new Error('bad-06g'))
             }
-        })
+        }, { timeout: 299999 }) //服務端等待procFun回覆之上限另取一值, 使下方之300000只計呼叫端者(服務端之計時器見api-comu-wait.test.mjs)
         let req = await startReq() //連線於凍結前建立
         try {
             //Phase A(真實時鐘): 成功與失敗各一次, 記錄並確認300000之計時器皆被清除
@@ -1359,7 +1359,7 @@ describe('api-comu-rpc', function() {
             if (n === 3) {
                 gotAll()
             }
-        })
+        }, { timeout: 299999 }) //同06g: 使下方之300000只計呼叫端者
         let req = await startReq()
         let caps = []
         let cleared = new Set()

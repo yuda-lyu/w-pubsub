@@ -20,15 +20,17 @@ MQTT之發布訂閱伺服端、用戶端與服務調用套件
 - 不適用:瀏覽器直接連線本伺服端(伺服端只開 TCP,無 WebSocket);瀏覽器與後端之通訊請改用 `w-conver-ws` 或 `w-comor-mqtt`(兩者各有自己之伺服端)
 - 不適用:要求訊息依序送達
 - 不適用:需防持 token 者讀取資料:持 token 者仍可明確訂閱讀取任何主題,含收件 topic(`wpubsub/res/<clientId>`);需防持 token 者時須待授權
+- 限制:`procFun` 之事件物件恰為 `{ func, input, pm }`,不含呼叫者身分;`input` 內自報之身分(使用者名稱、`clientId` 等)任何能連線者皆可填寫,不可信,不得據以授權
+- 限制:不限制每一來源之連線數;伺服端開放給不受信任之網路時,由防火牆或反向代理限制
 
 ## API 一覽
 <!-- wpt:api:start files=WPubsubServer.mjs,WPubsubClient.mjs,WPubsubClientComu.mjs -->
 
 | 名稱 | 參數 | 說明 |
 | --- | --- | --- |
-| WPubsubServer | [opt], [opt.port], [opt.host], [opt.storage], [opt.tokens], [opt.maxSubscriptions] | 建立一個支援 Token 驗證與 LevelDB 持久化儲存的 MQTT Server |
+| WPubsubServer | [opt], [opt.port], [opt.host], [opt.storage], [opt.tokens], [opt.maxSubscriptions], [opt.maxMessageBytes], [opt.debug], [opt.funLog] | 建立一個支援 Token 驗證與 LevelDB 持久化儲存的 MQTT Server |
 | WPubsubClient | [opt], [opt.url], [opt.port], [opt.token], [opt.clientId], [opt.timeReconnect], [opt.debug], [opt.funLog], [opt.handleMessage] | 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能 |
-| WPubsubClientComu | serviceName, funcs, [opt], [opt.url], [opt.port], [opt.token], [opt.timeout], [opt.clientId], [opt.timeReconnect] | 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能 |
+| WPubsubClientComu | serviceName, funcs, [opt], [opt.url], [opt.port], [opt.token], [opt.timeout], [opt.clientId], [opt.timeReconnect], [opt.debug], [opt.funLog] | 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能 |
 
 <!-- wpt:api:end -->
 
@@ -83,7 +85,7 @@ let okToken = (v) => !given(v) || typeof v === 'string'
 - **A failed subscription rejects the request and nothing is published** (it used to be logged and the request was still published).
 - **A malformed response rejects `'invalid response'`.** While a request is waiting, a response with its `id` whose `func` is not a non-empty string, whose `mode` is not `output` (the client's own echoed `input` is ignored), or whose `output.state` is neither `success` nor `error`, rejects it with the fixed string `'invalid response'` and prints no response content. Before, the request was left pending (an unknown `state` also printed the response).
 - **`invalid mode[...]` is now `invalid mode`** (the value is no longer echoed).
-- **`procFun` listeners should report failures with `pm.reject(...)`.** A listener that throws or rejects also produces an error reply, unless the call has already been answered (see "event listeners" below); an unanswered `pm` is covered by the caller timeout.
+- **`procFun` listeners should report failures with `pm.reject(...)`.** A listener that throws or rejects also produces an error reply, unless the call has already been answered (see "event listeners" below); an unanswered `pm` is covered by the caller timeout (and, in versions after 1.0.115, by the timeout of the provider itself, see "startup notice, message size limits and service replies" below).
 
 ### Breaking changes (event listeners, versions after 1.0.97)
 Events of `WPubsubServer`, `WPubsubClient` and `WPubsubClientComu` are now dispatched through `evEmit` of `wsemi`. While no listener fails, nothing changes (same events, order and arguments). The isolation relies on the emitter's own `emit`: if the application replaces `emit` on the returned object (for example to log every event), the package calls that `emit` once per event; a synchronous throw is still caught and reported, but it again skips the listeners registered after it, and an `async` rejection is not observed.
@@ -148,6 +150,27 @@ A will message is published by the broker itself, so the check that rejects an i
 - **A `CONNECT` whose will topic is empty or contains `#` or `+` is refused** with CONNACK `returnCode` 5 (not authorized) and reported as `broker-error` (`connection refused: will topic is not a valid topic name`); nothing is stored. Before, the connection was accepted, and on an abnormal disconnect the will was published as it was: a subscriber of `#` received a message whose topic is literally `#`, and a retained will was also stored as a retained message. A client that sets such a will must change it. Such a will already held in `storage` is removed by the will cleanup (`will message dropped: topic is not a valid topic name`).
 - **A `CONNECT` whose will topic has more than 100 levels is refused** the same way (`connection refused: will topic has too many levels`). Before, the connection was accepted and the will was silently discarded at the disconnect.
 - **A will that the cleanup fails to remove is no longer reported as dropped.** Before, `will message dropped: …` was emitted although the record was still in `storage`. Now only the original error is emitted as `broker-error`, the record is kept and a later cleanup round removes it; `will message dropped: …` is emitted once it has been removed.
+
+### Breaking changes (startup notice, message size limits and service replies, versions after 1.0.115)
+Server:
+
+- **`WPubsubServer` prints one warning at start-up when no verification is set**, that is, when `opt.tokens` is omitted, `null` or `[]`: `[w-pubsub WPubsubServer] no verification is set, anyone who can connect can use this service; set opt.tokens to require it`, with `{ fn, reason: 'noAuthenticate' }`. It is printed with `console.warn` just before the server starts listening and does not depend on `opt.debug`. Connections are still allowed as before. To send it to your own log, give the new option `opt.funLog` (`(msg, info) => {}`); an error thrown by it does not affect the start-up. With tokens nothing is printed.
+- **A packet from a client may be at most `opt.maxMessageBytes` bytes** (new server option, default `104857600`; an integer from 1 to 2147483647 or a numeric string). There was no limit before, so one client could make the server hold a message of any size in memory. The size is that of the whole MQTT packet (header, topic and payload): a packet of exactly the limit is accepted, a larger one closes the connection without being delivered or stored, and `client-error` is emitted with `packet too large` (MQTT 3.1.1 has no reply for it). An invalid value makes the constructor throw `invalid opt.maxMessageBytes: must be an integer from 1 to 2147483647`. What to know when you choose a limit:
+  - it also applies to the `CONNECT` packet, which carries the token, the `clientId` and the will message; a limit smaller than that packet refuses every client;
+  - it does not apply to what the server sends;
+  - a client resends an unconfirmed QoS 1 or 2 message after every reconnect. If that message is over the limit, the connection is closed again each time and the `publish()` stays pending until `clear()`. The limit must therefore be larger than the largest message your clients send. A QoS 0 message over the limit is lost and its `publish()` still resolves `done`.
+- **A connection that has not passed verification may send at most 524288 bytes, in at most 4096 reads** (fixed). This is more than the largest valid `CONNECT` packet needs, and data sent after a complete `CONNECT` is not counted, so valid clients are not affected; a connection that sends more is closed without a reply.
+- The size limits do not limit the number of elements or the nesting depth of the JSON inside a message, and the number of connections is not limited.
+
+Service calls (`WPubsubClientComu`):
+
+- **A request that arrives while no `procFun` listener is registered is answered at once** with the fixed string `'no procFun listener'`. Before, the caller waited until its own timeout, or forever with `timeout` `0`. Register the `procFun` listener right after `new WPubsubClientComu(...)`, before any `await`. **When several clients provide the same function, the caller takes the first answer**, so this answer (and `'procFun timeout'` below) can arrive before the real result: every provider must handle all the functions it lists in `funcs`, and a client that only calls services must give `funcs` as `[]`.
+- **The provider stops waiting for `pm` after its own `opt.timeout`** (the option that already sets the default request timeout; 300000 ms when omitted, `0` waits without a limit) and answers with the fixed string `'procFun timeout'`. Before, a `pm` that was never settled was kept forever and nothing was answered. Settling `pm` later sends nothing, and the work inside the listener is not cancelled. **If a function of yours takes longer than 5 minutes, give the provider a larger `opt.timeout` (or `0`)**, in addition to the timeout of the caller. With equal timeouts the caller usually gives up first and gets `'request timeout'`.
+- **After `clear()` of the provider, an unsettled `pm` is neither waited for nor answered**; its caller is settled by its own timeout.
+
+Options:
+
+- **`opt.debug: true` now also reports option names the package does not know**, for example a misspelled `opt.token` given to the server: a fixed message for each name, once per process, printed with `console.warn` or handed to `opt.funLog`; the value is never printed. This covers `WPubsubServer` (new option `opt.debug`), `WPubsubClient`, `WPubsubClientComu` and the fourth argument of `reqServiceFunc`. Unknown names are still ignored, not rejected, and without `opt.debug` nothing is printed.
 
 ### Earlier upgrade notes (server moved from aedes 0.51 to 1.2)
 The server side was moved from aedes 0.51 to aedes 1.2 (0.x has unfixed security advisories, e.g. a single packet with `__proto__` or `constructor` as topic or clientId crashed the broker). The public API (`new WPubsubServer(opt)`, events, `clear()`, and the client classes) keeps its signatures; what you may need to adapt (the current Node.js requirement and versions are those of *Breaking changes (aedes 2.x and subscription limit)* above):

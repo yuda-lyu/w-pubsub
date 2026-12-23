@@ -4,4 +4,16 @@
 let clientInner = new WeakMap()
 
 
+//optForwarded, 套件內部用(不屬公開介面): WPubsubClientComu原樣轉交給WPubsubClient之opt; 其未宣告之鍵已由WPubsubClientComu提示, WPubsubClient不再重複提示(亦不把opt.timeout當成未宣告)
+let optForwarded = new WeakSet()
+
+
+//keysOptClient, WPubsubClient宣告之opt鍵(opt.debug為true時, 其餘之鍵以固定訊息提示); WPubsubClientComu之鍵為此加上timeout
+let keysOptClient = ['url', 'port', 'token', 'clientId', 'timeReconnect', 'handleMessage', 'debug', 'funLog']
+
+
 export default clientInner
+export {
+    optForwarded,
+    keysOptClient
+}
