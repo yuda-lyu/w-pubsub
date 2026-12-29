@@ -99,11 +99,11 @@
 
 ### R-EVENT-06 內部運作不依賴對外事件物件之監聽(2026-12-29 新增,ps1765)
 
-- 規則:本套件不在回傳給使用端之事件物件上掛任何監聽器,亦不以派發事件於其上之方式通知自己.等待上線以內部之 `waiters`(R-CLIENT-10),服務調用之收訊與連線狀態以 `clientInner` 之 `onMessage`、`onConnect`、`onClose` 掛鉤(`src/clientInner.mjs`,`WeakMap`,不在事件物件上加屬性).故使用端移除任一事件之全部監聽器後,等待上線、收訊、服務調用、重連、`clear()` 照常;使用端自行 `emit('message', …)`、`emit('connect')`、`emit('__online__')` 者只送達自己之監聽器,不觸發內部處理.
+- 規則:本套件不在回傳給使用端之事件物件上掛任何監聽器,亦不以派發事件於其上之方式通知自己.等待上線以內部之 `waiters`(R-CLIENT-10),服務調用之收訊與連線狀態以 `clientInner` 之 `onMessage`、`onOffline`、`onSessionNone` 掛鉤(`src/clientInner.mjs`,`WeakMap`,不在事件物件上加屬性).故使用端移除任一事件之全部監聽器後,等待上線、收訊、服務調用、重連、`clear()` 照常;使用端自行 `emit('message', …)`、`emit('connect')`、`emit('__online__')` 者只送達自己之監聽器,不觸發內部處理.
 - 對外事件之內容、次數、時機不變.`procFun` 為回覆型事件,移除其監聽器者依 R-COMU-09 回覆固定訊息,屬規格.
 - why:原以事件物件之內部事件名喚醒等待者、以 `message` 監聽器收服務調用之訊息:使用端移除監聽器後等待者與服務調用無法了結,自行派發者被當成收到之訊息.
-- 盤點:Grep `wpc\.(on|once)\(` 與 `ev\.(on|once)\(` 於 `src/`,去除註解與 JSDoc 後須 0;Grep `inner\.on(Message|Connect|Close)` 於 `src/`(掛上 3:`WPubsubClientComu`;呼叫 3:`WPubsubClient`,各帶存在判定).
-- 站點:`src/clientInner.mjs`、`src/WPubsubClient.mjs`(`waiters`、`inner` 之三個掛鉤)、`src/WPubsubClientComu.mjs`(`inner.onClose`、`inner.onConnect`、`inner.onMessage`).
+- 盤點:Grep `wpc\.(on|once)\(` 與 `ev\.(on|once)\(` 於 `src/`,去除註解與 JSDoc 後須 0;Grep `inner\.on(Message|Offline|SessionNone)( =|\()` 於 `src/`(掛上 3:`WPubsubClientComu`;呼叫 3:`WPubsubClient`,各帶存在判定).
+- 站點:`src/clientInner.mjs`、`src/WPubsubClient.mjs`(`waiters`、`inner` 之三個掛鉤)、`src/WPubsubClientComu.mjs`(`inner.onOffline`、`inner.onSessionNone`、`inner.onMessage`).
 - 測試:`test/api-internal-events.test.mjs` T-IEV-01~03(三個類別之每個公開事件名各做一次「移除全部監聽器後功能照常」)、04(自行派發 `message`)、05(自行派發 `connect`、`__online__`)、06(移除全部監聽器後之 `clear()`).
 
 ### R-EVENT-03 用戶端與 `procFun` 之監聽器出錯通報

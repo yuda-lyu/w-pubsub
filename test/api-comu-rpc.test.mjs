@@ -1137,28 +1137,12 @@ describe('api-comu-rpc', function() {
         let clientId = nextId('req')
         let req = new WPubsubClientComu(nextId('svc-req'), [], { url, port: deadPort, token, clientId, timeReconnect: 300 })
 
-        //spy底層publish, 並以subscribe之callback作為「send已可繼續」之同步點
+        //spy底層publish; 上線後以同一呼叫端之後續發布為屏障(等待上線者依登記順序繼續)
         let pubCalls = []
         let origPub = mqtt.MqttClient.prototype.publish
         mqtt.MqttClient.prototype.publish = function(topic, ...rest) {
             pubCalls.push(topic)
             return origPub.call(this, topic, ...rest)
-        }
-        let subCb = null
-        let subDone = new Promise((resolve) => {
-            subCb = resolve
-        })
-        let origSub = mqtt.MqttClient.prototype.subscribe
-        mqtt.MqttClient.prototype.subscribe = function(topic, opts, cb) {
-            let wrapped = (err, granted) => {
-                try {
-                    cb(err, granted)
-                }
-                finally {
-                    subCb()
-                }
-            }
-            return origSub.call(this, topic, opts, wrapped)
         }
 
         let local = null
@@ -1168,16 +1152,15 @@ describe('api-comu-rpc', function() {
 
             local = await startServer({ port: deadPort, storage: `${dir}/db-06f`, tokens: [token] })
 
-            //等到請求之subscribe完成(SUBACK), 再讓send之後續微任務執行
-            await guard(subDone, 8000, '06f-suback')
-            await flush()
-            await flush()
+            //其後之請求與發布皆完成後, 仍無該請求之發布
+            await expectReject(req.reqServiceFunc('svc-06f-none', 'f', {}, { timeout: 1000 }), 8000, '06f-barrier')
+            await guard(req.publish('t/06f-barrier', 1, 2), 8000, '06f-barrier-publish')
+            assert.ok(pubCalls.includes('svc-06f-none:f'), `前提: 上線後之請求有發布, 實得: ${JSON.stringify(pubCalls)}`)
 
             assert.ok(!pubCalls.includes('svc-06f:f'), `逾時後不得發布該請求, 實得: ${JSON.stringify(pubCalls)}`)
         }
         finally {
             mqtt.MqttClient.prototype.publish = origPub
-            mqtt.MqttClient.prototype.subscribe = origSub
             await clearQuiet(req)
             if (local) {
                 await local.wps.clear()
@@ -1469,11 +1452,12 @@ describe('api-comu-rpc', function() {
             req = await startReq()
             let r = await guard(req.reqServiceFunc('svc-06n', 'f', {}), 8000, '06n')
             assert.strict.deepStrictEqual(r, 'ok-06n')
-            let isMode = (a, mode) => a[1] && String(a[1]).includes(`"mode":"${mode}"`)
+            let text = (a) => new TextDecoder().decode(a[1]) //交給mqtt.js者為UTF-8位元組
+            let isMode = (a, mode) => a[1] && text(a).includes(`"mode":"${mode}"`)
             let inputs = spyPub.calls.filter((a) => a[0] === 'svc-06n:f' && isMode(a, 'input'))
             assert.ok(inputs.length >= 1, '須有請求之發布')
             //回應發至請求所帶之replyTo(調用端之收件topic, R-COMU-08)
-            let replyTo = JSON.parse(String(inputs[0][1])).__msg__.replyTo
+            let replyTo = JSON.parse(text(inputs[0])).__msg__.replyTo
             assert.ok(typeof replyTo === 'string' && replyTo.startsWith('wpubsub/res/'), '請求須帶收件topic之replyTo')
             let outputs = spyPub.calls.filter((a) => a[0] === replyTo && isMode(a, 'output'))
             assert.ok(outputs.length >= 1, '須有回應之發布')

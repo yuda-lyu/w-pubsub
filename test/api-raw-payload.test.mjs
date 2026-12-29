@@ -178,4 +178,76 @@ describe('api-raw-payload', function() {
         assert.deepStrictEqual(funArgs, [[{ topic: 'raw/t', message: '', raw: new Uint8Array(Buffer.from('plain')) }]])
     })
 
+    it('T-RAW-05b: message事件與處理函數所得之raw各為一份: 任一方就地改寫位元組, 另一方所得者不變', async function() {
+        let bytes = new Uint8Array(Buffer.from('plain'))
+        let kept = []
+        let seen = [] //處理函數被呼叫當下之內容
+        let h = (m) => {
+            kept.push(m.raw)
+            m.raw.fill(0)
+        }
+        let push = funArgs.push
+        funArgs.push = function(...args) { //處理函數收到時先留存內容, 再就地改寫
+            seen.push(args[0][0].raw.slice())
+            let r = push.apply(this, args)
+            args[0][0].raw.fill(1)
+            return r
+        }
+        subFun.on('message', h)
+        try {
+            await sendForeign('raw/t', 'plain')
+            await recv(1)
+        }
+        finally {
+            subFun.off('message', h)
+            funArgs.push = push
+        }
+        assert.deepStrictEqual(seen, [bytes])
+        assert.deepStrictEqual(kept, [new Uint8Array(5)])
+        assert.deepStrictEqual(funArgs[0][0].raw, new Uint8Array(5).fill(1))
+    })
+
+    it('T-RAW-06: message監聽器與處理函數並存時才多複製一份raw, 只有其一或為本套件格式者不多複製', async function() {
+        let size = 4321
+        let proto = Object.getPrototypeOf(Uint8Array.prototype)
+        let orig = proto.slice
+        let n = 0
+        let count = async(f) => {
+            n = 0
+            proto.slice = function(...args) {
+                if (Object.getPrototypeOf(this) === Uint8Array.prototype && this.length === size) {
+                    n++
+                }
+                return orig.apply(this, args)
+            }
+            try {
+                await f()
+            }
+            finally {
+                proto.slice = orig
+            }
+            return n
+        }
+        let h = () => {}
+        //sub只有監聽器, subFun只有處理函數
+        assert.strictEqual(await count(async() => {
+            await sendForeign('raw/t', Buffer.alloc(size, 'x'))
+            await recv(1)
+        }), 0)
+        subFun.on('message', h)
+        try {
+            assert.strictEqual(await count(async() => {
+                await sendForeign('raw/t', Buffer.alloc(size, 'x'))
+                await recv(2)
+            }), 1)
+            assert.strictEqual(await count(async() => {
+                await sendForeign('raw/t', JSON.stringify({ __msg__: 'x'.repeat(size - 14) }))
+                await recv(3)
+            }), 0)
+        }
+        finally {
+            subFun.off('message', h)
+        }
+    })
+
 })

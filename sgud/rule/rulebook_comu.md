@@ -4,10 +4,10 @@
 
 ### R-COMU-01 `reqServiceFunc` 須於發布前登記等待者(2026-12-02 新增)
 
-- 規則:服務端之回應可能先於請求之 `publish` 確認(QoS 2 之 PUBCOMP)到達(負載下 LevelDB 寫入變慢,或被調用之服務即為自己),`procOutput` 以 `kpPm[id]` 找等待者;若等 `publish` 完成後才登記,該回應被視為無等待者而丟棄,請求永不返回.故 `kpPm[id] = pmm` 須在 `wpc.publish` 呼叫**之前**;`publish` 失敗仍以 `pmm.reject(err)` 傳遞.**不另掛空 `catch`**(2026-12-06 移除原 `pmm.catch(() => {})`,其註解所稱之 `await pmm` 已不存在):`pmm` 之處理者(`pmTimeout` 內之 `Promise.race`,或 `timeout=0` 時之 `p.catch`)皆於 `reqServiceFunc` 同一次同步執行內掛上(函式內無 `await`),而 `pmm` 最早之 reject 來自 `send()` 之 `catch` 或 message 事件,皆晚於此;證據:移除後全套 123 passing,`R-COMU-06p`(含 `timeout` 為 `0` 與 `8000`、自己提供之服務立即 reject)無未處理之拒絕,且植入 `pmm.then(() => {})`(派生 Promise 無處理)之對照變異使 `R-COMU-06p` 轉紅(測試有鑑別力).
+- 規則:服務端之回應可能先於請求之 `publish` 確認(QoS 2 之 PUBCOMP)到達(負載下 LevelDB 寫入變慢,或被調用之服務即為自己),`procOutput` 以 `waits.get(id)` 找等待者;若等 `publish` 完成後才登記,該回應被視為無等待者而丟棄,請求永不返回.故 `waits.set(id, settle)` 須在 `send()` 呼叫**之前**;送出失敗經 `settle(false, err)` 傳遞(R-COMU-10).**不另掛空 `catch`**(2026-12-06 移除原 `pmm.catch(() => {})`,其註解所稱之 `await pmm` 已不存在):`pmm` 之處理者(`pmTimeout` 內之 `Promise.race`,或 `timeout=0` 時之呼叫端)皆於 `reqServiceFunc` 同一次同步執行內掛上(函式內無 `await`),而 `pmm` 最早之 reject 來自 `send()` 之 `catch` 或 message 事件,皆晚於此;證據:移除後全套 123 passing,`R-COMU-06p`(含 `timeout` 為 `0` 與 `8000`、自己提供之服務立即 reject)無未處理之拒絕,且植入 `pmm.then(() => {})`(派生 Promise 無處理)之對照變異使 `R-COMU-06p` 轉紅(測試有鑑別力).
 - why:修前於 `.then` 內才登記,實測(PUBCOMP 延後 500 ms)5 秒內 `reqServiceFunc` 無結果,為高負載下之偶發懸置.
-- 盤點:Grep `kpPm\[id\] =` 於 `src/`,須恰 1 處且位於 `wpc.publish(` 之前.
-- 站點(行號 2026-12-12):`src/WPubsubClientComu.mjs:571-585`(id、pmm、登記)、`:593`(先 `await ensureInbox()`,R-COMU-08)、`:597`(`publish`)、`:629`(settle 後刪除).登記仍在 `ensureInbox` 與 `publish` 之前.
+- 盤點:Grep `waits\.set\(` 於 `src/`,須恰 1 處且位於 `send` 之定義與呼叫之前.
+- 站點:`src/WPubsubClientComu.mjs` 之 `reqServiceFunc`(`settle`、`waits.set`、`send`);登記在等待上線、`ensureInbox`(R-COMU-08)與送出之前.
 - 測試:`test/api-comu.test.mjs` R-COMU-01a(成功回應)、R-COMU-01b(失敗回應且無未處理之拒絕);以事件閘門扣住請求端之 PUBCOMP 直到回應已送達並被處理,修前紅(10 秒防懸置逾時)、修後綠.
 
 ### R-COMU-02 `funcs` 為空時不訂閱任何主題
@@ -32,7 +32,7 @@
 - 限制(2026-12-29 實測,本套件自身,晚於 1.0.118 起):BigInt 之包裝值而沒有字串型別標籤者(`Object(1n)` 之原型被改換,或自有之 `Symbol.toStringTag` 為 `undefined`),其內建標籤與一般物件同為 `Object`,`isWhole` 認不出而送出 `{}`;直接 `JSON.stringify` 為拋錯(即應回固定訊息).一般之 BigInt 與 `Object(1n)` 不受影響.要精確判定,須對每個一般物件多試一次 `BigInt.prototype.valueOf`(非包裝值者拋錯),編碼耗時約為 3.5 倍(1 MB)至 7 倍(5 MB),故未採用.
 - 讀遮罩結果之原型欄位者(升 wsemi 時逐一核對):`errToObj`(`Object.keys`、`name`、`message`、`code`、`cause`、`errors`)、`pickErrBase`(`name`、`message`、`code`)、`isRealError`(`instanceof`、內部標籤);盤點:Grep `maskDiagErr\(` 於 `src/`(須 3:`toWire.mjs` 1、`WPubsubClientComu.mjs` 2〔拒絕值頂層、不可序列化退路〕,結果只交給此三者與 `toWire`).
 - 盤點(2026-12-29 重核):Grep `^function (isRealError|errToObj|isWhole|copyLevel|toWire)\(` 於 `src/toWire.mjs`(各 1);Grep `let pickErrBase|let encodeOutput` 於 `src/WPubsubClientComu.mjs`(各 1);Grep `getDiagSecrets\(` 於 `src/`,去除註解後須 1;Grep `isError\b` 於 `src/`(須 0);Grep `isRealError\(` 於 `src/`(須 3:定義、`toWire` 之 `conv`、不可序列化退路);Grep `setOwnKey\(` 於 `src/`(須 2:`errToObj`、`copyLevel`);以外來之鍵寫入一般物件者不得用 `o[k] = v`;`Array.isArray` 於 `src/WPubsubClientComu.mjs` 仍須恰 1(R-COMU-02).
-- 以變數為鍵之寫入站點(2026-12-29 全 `src/` 盤點,Grep `\[[a-zA-Z.]+\] = `):`snapOptClient` 之 `r[k]`(k 為固定之宣告鍵)、`kpTopic[topic]`(鍵必含 `:`)、`kpPm[id]`(本地 `genID()`)、`WPubsubServer` 之 `persistenceInstance[name]`、`client[name]`(固定之方法名)與 `kpSeen[brokerId]`(`Object.create(null)`)、`client.duplicates[brokerId]`(aedes 之物件,鍵為 broker 之 id)——共 7 處,皆刻意不套:鍵非由對方決定,或物件無原型.
+- 以變數為鍵之寫入站點(2026-12-29 全 `src/` 盤點,Grep `\[[a-zA-Z.]+\] = `):`snapOptClient` 之 `r[k]`(k 為固定之宣告鍵)、`kpTopic[topic]`(鍵必含 `:`)、`WPubsubServer` 之 `persistenceInstance[name]`、`client[name]`(固定之方法名)與 `kpSeen[brokerId]`(`Object.create(null)`)、`client.duplicates[brokerId]`(aedes 之物件,鍵為 broker 之 id)——共 6 處,皆刻意不套:鍵非由對方決定,或物件無原型.
 - 站點:`src/toWire.mjs`(`isRealError`、`errToObj`、`isWhole`、`copyLevel`、`toWire`)、`src/WPubsubClientComu.mjs`(`pickErrBase`、`encodeOutput`、`waitProc` 之成功與失敗、`reqServiceFunc` 之 `input`).
 - 測試(2026-12-29 新增):`test/api-comu-wire.test.mjs`(埠 `listen(0)`)T-WIRE-01、02(`toJSON` 為自有屬性或在原型上,各於 8 種位置與 6 種位置:計次為 0、原 Error 不被改寫)、03(`toJSON` 會拋錯者與跨 realm 者照常)、04、05(`__proto__` 鍵)、06(循環仍得固定訊息)、07(不含 Error 者依 JSON 語意,含 `JSON.rawJSON()` 所得者與自訂型別標籤之包裝值)、08(每鍵只讀一次;同一物件於多處者每處各讀一次)、09(未配對之代理碼元往返相同)、10(自訂型別標籤之物件與 `Map` 等內建物件,其自有屬性內之 Error 亦同).
 - 測試:`test/api-comu-rpc.test.mjs` R-COMU-04a(Error→`{name,message}`)、04b(TypeError＋code)、04c(AggregateError＋cause)、04d(resolve 內 Error)、04e(input 內 Error)、04f(監聽器同步拋 Error)、04g(拒絕值之字串、物件、Error 遮憑證,逐字比對)、04h(無 stack)、04i(Date／Map／undefined／NaN 之 JSON 語意)、04j(input 與成功值內之 Error 遮憑證、一般資料不遮)、04k(其他自有屬性保留)、04l(自定義 `toJSON` 之 Error)、04m(只具字串 name、message 之類別實例與一般物件不算 Error:input 與成功值逐字原值、拒絕值整份遮罩、不可序列化者回 `invalid reason`)、04n(跨 realm Error 與 `DOMException`)、04o(訊息含 token、網址帳密之 `DOMException` 於拒絕值、成功值、input、`cause` 與不可序列化退路皆遮罩後照傳含 `code`)、05f/05g(不可序列化與循環之 Error 退回 name/message;同一 Error 多次引用非循環者照常)、05l(一次編碼內同一 Error 只轉換一次、循環不靠堆疊溢位.**計次前提**(2026-12-08 起):只計本套件自身之呼叫(呼叫端為 `src/WPubsubClientComu.mjs`),不以屬性讀取次數推本套件之行為——相依之遮罩讀哪些屬性、讀幾次非本套件之規格.轉換以 `errToObj` 對 Error 之 `Object.keys` 計,逐一列出被轉換之 Error(每個恰一次;`errToObj` 改用他法列舉時單一 Error 案即紅,須同步改本案之計法);循環以本套件呼叫之 `JSON.stringify` 所拋為 `TypeError`(偵測到循環)而非 `RangeError`(堆疊溢位)驗.`seen` 之兩條登記〔原值、遮罩副本〕各有只有它抓得到之案——重複引用之**成功值**須有 message 含 token 之 Error〔遮罩副本與原值不同一〕,否則兩條登記同一鍵而分不出;成功值內之自指與互指亦各一案).
@@ -47,9 +47,9 @@
 
 ### R-COMU-06 請求逾時、單一結局與清理(2026-12-05 新增)
 
-- 規則:建構 `opt.timeout`(毫秒,`rd.int` `{use:'timer'}`)預設 `300000`,`0` 表不逾時;每次呼叫之 `optReq.timeout` 覆蓋,無效值依 K3 改用預設(`opt.debug` 時警告).起算於呼叫當下(涵蓋等上線、訂閱、發布、等回應),計時一律用 wsemi `pmTimeout`(不自寫 `setTimeout`／`Promise.race` 計時器),`timeout=0` 不包.逾時 reject 固定字串 `'request timeout'`(不傳 pmTimeout 之 Error,以免與服務端之 `code:'TIMEOUT'` 混淆).逾時或失敗後刪 `kpPm[id]`、不自 unsubscribe;`bDone` 使逾時後不再發布:`send()` 於 `ensureInbox()` 之後另 `await inner.waitOnline()`,上線時才判 `bDone` 並發布(2026-12-29 ps1765;收件主題已訂閱而目前離線者,原由 `publish` 自行等待,逾時之請求於重連後仍會送出).`clear()` 先設 `bCleared` 並把 `kpPm` 內全部等待者 reject `'client cleared'`,並中止提供服務端之等待(R-COMU-09),再呼叫原 `clear`;其後呼叫立即 reject 同字串(常數 `msgCleared`),且此判定為 `reqServiceFunc` 之第一步(先於引數檢查、讀 `optReq` 與編碼;2026-12-29 ps1765),編碼期間(存取器、`toJSON` 內)才呼叫 `clear()` 者於編碼後再判一次.`optReq.onTrace` 觀察 `pmTimeout` 之 `start`／`timeout`／`settle` 事件(轉交使用者,事件物件凍結);包裝函數須把使用端回調之回傳值交還 wsemi `getTrace`,其 rejection 才會被忽略(不交還即成未處理之拒絕,Node 預設結束行程);`timeout=0` 時不呼叫.本次呼叫之無效值警告依 `optReq.debug`／`optReq.funLog`.
-- 限制:逾時只代表呼叫端不再等,**不取消**服務端之執行;逾時當下已交給 mqtt.js 之請求(已送出而未確認者)仍會由其重送.
-- 盤點:Grep `pmTimeout\(` 於 `src/`(須 2,皆於 `WPubsubClientComu`:`reqServiceFunc` 與提供服務端之 `waitProc`);Grep `Promise\.reject\('request timeout'\)`(須 1);Grep `(pm\.reject|Promise\.reject)\(msgCleared\)` 於 `src/WPubsubClientComu.mjs`(須 3:`clear` 之了結、`reqServiceFunc` 之入口與編碼後);Grep `inner\.waitOnline\(\)`(須 1,其後緊接 `bDone` 之判定);Grep `return onTrace \? onTrace\(e\) : undefined`(須 1).
+- 規則:建構 `opt.timeout`(毫秒,`rd.int` `{use:'timer'}`)預設 `300000`,`0` 表不逾時;每次呼叫之 `optReq.timeout` 覆蓋,無效值依 K3 改用預設(`opt.debug` 時警告).起算於呼叫當下(涵蓋等上線、訂閱、發布、等回應),計時一律用 wsemi `pmTimeout`(不自寫 `setTimeout`／`Promise.race` 計時器),`timeout=0` 不包.逾時 reject 固定字串 `'request timeout'`(不傳 pmTimeout 之 Error,以免與服務端之 `code:'TIMEOUT'` 混淆).了結一律經 `settle`(R-COMU-10):當下即移除等待者、釋放等待上線之登記,其後不再送出,不自 unsubscribe.逾時由 `trace` 收到 `timeout` 事件時 `settle(false, 'request timeout')`,先於 `pmTimeout` 自身之 reject,亦先於使用端之 `onTrace`.`send()` 先 `await inner.waitOnline(job)`,上線且未了結才訂閱收件主題並送出(各請求自行等待,不由共用之訂閱代為等待,其登記才能隨該請求了結而釋放).`clear()` 先設 `bCleared` 並把 `waits` 內全部等待者 `settle(false, 'client cleared')`,並中止提供服務端之等待(R-COMU-09),再呼叫原 `clear`;其後呼叫立即 reject 同字串(常數 `msgCleared`),且此判定為 `reqServiceFunc` 之第一步(先於引數檢查、讀 `optReq` 與編碼;2026-12-29 ps1765),編碼期間(存取器、`toJSON` 內)才呼叫 `clear()` 者於編碼後再判一次.`optReq.onTrace` 觀察 `pmTimeout` 之 `start`／`timeout`／`settle` 事件(轉交使用者,事件物件凍結);包裝函數須把使用端回調之回傳值交還 wsemi `getTrace`,其 rejection 才會被忽略(不交還即成未處理之拒絕,Node 預設結束行程);`timeout=0` 時不呼叫.本次呼叫之無效值警告依 `optReq.debug`／`optReq.funLog`.
+- 限制:逾時只代表呼叫端不再等,**不取消**服務端之執行;逾時當下已送出而未獲確認之請求,於 broker 保留本端 session 之重連後仍會送達(R-COMU-10 第 5 點).
+- 盤點:Grep `pmTimeout\(` 於 `src/`(須 2,皆於 `WPubsubClientComu`:`reqServiceFunc` 與提供服務端之 `waitProc`);Grep `settle\(false, 'request timeout'\)`(須 1);Grep `(settle\(false, |Promise\.reject\()msgCleared\)` 於 `src/WPubsubClientComu.mjs`(須 3:`clear` 之了結、`reqServiceFunc` 之入口與編碼後);Grep `inner\.waitOnline\(job\)`(須 1,其後緊接 `job.done` 之判定);Grep `return onTrace \? onTrace\(e\) : undefined`(須 1).
 - 站點:`src/WPubsubClientComu.mjs` 之 `timeoutDefault`(建構預設)、`reqServiceFunc`(每次呼叫之讀取、已 `clear` 者、`send`、`trace`、`pmTimeout`)、`wpc.clear` 之包裝.
 - 測試:`test/api-comu-rpc.test.mjs` R-COMU-06a(200ms 逾時與事件序)、06b(每次呼叫覆蓋與 `0`)、06c(預設 300000 以假時鐘驗)、06d(無效值改用 300000)、06e(逾時後服務端才 resolve)、06f(無 broker 逾時後上線不發布)、06g(300000 計時器皆清除)、06h(等回應中 `clear()`)、06i(`clear()` 後呼叫)、06j(了結後不留等待者:以同 id 之到回應走無等待者路徑為證)、06k(多筆等待中 `clear()`)、06l(建構之 `timeout` 無效／`0`／數字字串與警告)、06m(`onTrace` 拋錯與 rejection)、06n(請求與回應之發布、兩端之訂閱皆 QoS 2)、06o(`timeout:1` 以 1 ms 啟動並 reject 固定字串;`timeout:0` 於服務端扣住回應期間不逾時、回應到即成功)、06p(自己提供之服務立即 reject／resolve、訂閱失敗、發布失敗、等回應中 `clear()`、逾時,`timeout` 為 `0` 與 `8000` 皆無未處理之拒絕;含自行收集 `unhandledRejection`,植入 `pmm.then(() => {})` 之對照變異轉紅);`test/api-publish-guard.test.mjs` T-PG-04(`clear()` 之後不論引數皆同一字串,不讀 `optReq`、不編碼)、05(編碼時 `clear()`)、16(收件主題已訂閱而離線:逾時者上線後不發布、未逾時者照常).
 
@@ -92,25 +92,48 @@
 - 站點:`src/WPubsubClientComu.mjs` 之 `waitProc`、`procInput` 內之 `core`、`wpc.clear` 之包裝.
 - 測試:`test/api-comu-wait.test.mjs` T-PWAIT-01~07(無監聽器立即回錯、逾時回錯且其後不再回覆、等待上限之取值與計時器清除、`clear()`、固定訊息不遮罩、中止清單不累積、覆寫 `emit` 者不誤判);`test/api-clear-waiters.test.mjs` T-CW-14(子行程於 `clear()` 後自然結束);R-EVENT-05e.
 
+### R-COMU-10 已了結之請求不得再送出(2026-12-29 新增,ps1925)
+
+- 規則:
+  1. `reqServiceFunc` 每次呼叫只有一個了結點 `settle(ok, v)`(回應、逾時、`'connection lost'`、`clear()`、訂閱或發布失敗),先到者為準.了結當下**同步**設 `job.done`、自 `waits` 移除、呼叫 `job.release()`(移除該次等待上線之登記與約 201 秒之計時器),不經 `.finally` 等微任務.
+  2. 交給 mqtt.js 前之最後判定只有 `deliver` 一處:等待上線(`waitOnlineJob`:喚醒後又已離線者續等,已了結者不等) → 判 `bCleared` → 判 `job.done` → `client.publish`,判定與交出之間沒有 `await`.故交出時必為上線,不會由 mqtt.js 之暫存代為等待上線.
+  3. 已交出而未獲確認者記於 `sHeld`.重連之 CONNACK 為接受(`returnCode` 0)而 `sessionPresent` 為 `false` 時,先了結斷線前之等待者(R-SESS-01),再逐一 `client.removeOutgoingMessage(mid)`,不重送.`mid` 以 `client.publish` 之 `cbStorePut`(配置識別碼並存入暫存當下同步呼叫)取得.處置須在 mqtt.js 之 `packetreceive` 事件:mqtt.js 於該事件之後才重送暫存,全部重送並獲確認後才派發 `connect`.
+  4. 一般 `publish` 與提供者之回應不在 `sHeld` 內,照常由 mqtt.js 重送.
+  5. broker 保留 session 者**不移除**:broker 可能已記下該 QoS 2 識別碼,移除後該識別碼用於另一則時會被視為重複而不送達(aedes 2.1.0 實測:2 則只送達 1 則;無 session 者與不移除者皆 2 則).故此時逾時之請求仍會送達並執行一次;README 與 JSDoc 寫明「拒絕不代表沒有執行」.
+- 時序(請求所處階段 × 重連後有無 session × 了結原因;欄為伺服器端收到該請求之次數,`前` 為斷線前已收到者):
+
+| 斷線時之階段 | 無 session:等待中 | 無 session:逾時 | 有 session:等待中 | 有 session:逾時 | `clear()` |
+|---|---|---|---|---|---|
+| 斷線後才呼叫 | 1(取得回應) | 0 | 1(取得回應) | 0 | 0 |
+| 收件主題訂閱中 | 0(reject 訂閱之錯誤) | 0 | 0(同左) | 0 | 0 |
+| 尚未交給 mqtt.js | 0(`'connection lost'`) | 0 | 1(取得回應) | 0 | 0 |
+| 已交出,PUBLISH 未到達 | 0(`'connection lost'`) | 0 | 1(取得回應) | **1**(第 5 點) | 0 |
+| PUBLISH 已到達而未完成確認,或等待回應中 | 前 1(`'connection lost'`) | 前 1 | 前 1(取得回應) | 前 1 | 前 1 |
+
+- 盤點(2026-12-29):Grep `job\.done = true` 於 `src/`(須 1:`settle`);Grep `client\.publish\(` 於 `src/`(須 1:`deliver`,其前最近之 `await` 為等待上線,其後有 `bCleared`、`job.done` 二判定);Grep `inner\.deliver\(` 於 `src/`(呼叫須 2:請求帶 `job`、回應不帶);Grep `await wpc\.publish\(` 於 `src/`,去除 JSDoc 範例後須 0;Grep `removeOutgoingMessage\(` 於 `src/`(須 1);Grep `waits\.(set|delete)\(`(各 1).
+- 同形站點:`subscribe`、`unsubscribe`、一般 `publish` 與提供者之回應——**刻意不套**:沒有逾時等「先了結、後送出」之路徑,只由上線、`clear()` 或約 201 秒之上限了結(R-CLIENT-10),了結後不再繼續.
+- 站點:`src/WPubsubClient.mjs`(`waitOnline`、`waitOnlineJob`、`sHeld`、`packetreceive`、`deliver`)、`src/WPubsubClientComu.mjs`(`waits`、`reqServiceFunc` 之 `job`、`settle`、`send`)、`src/clientInner.mjs`(`job` 之形狀).升級 mqtt 時須跑本規則之測試(依賴 `packetreceive` 之先後、`cbStorePut`、`getLastMessageId`、`removeOutgoingMessage`).
+- 測試:`test/api-comu-settled.test.mjs`(埠 `listen(0)`)T-SET-01(上表全部 66 格,各格一案;經 `test/tools/cutProxy.mjs` 之轉送使連線停在指定階段後中斷,以伺服器端收到之內容為準、以後續請求為屏障)、02(有給 `clientId` 而 broker 已無其 session:請求不送往新伺服器端,同時未獲確認之一般發布照常重送)、03(CONNACK 被拒者不視為遺失 session)、04(於 `offline`、`close` 監聽器內呼叫者屬斷線期間才發出)、05(上線當下 `clear()`)、06(喚醒後隨即又斷線)、07(離線 100 筆逾時後登記與計時器皆已釋放)、08(了結當下即同步釋放)、09(逾時後才到之回應)、10(已獲確認之請求自 `sHeld` 移除:其識別碼其後由一般發布使用時,該發布照常重送).
+
 ### R-SESS-01 session 依 clientId 之有無而定;無 session 之重連使等待中之請求 reject(2026-12-11 新增,ps927b,主控裁示 R3a、R4b、R5a)
 
 - 規則:
   - `WPubsubClient`(含 `WPubsubClientComu`)未給 `clientId`(未給／`undefined`／`null`)者以 `clean: true` 連線(自動產生 `cl-<id>`,短暫斷線期間之訊息不補收);給了有效 `clientId` 者 `clean: false`(持久 session,離線補收,R-PERSIST-01 不變).
-  - `WPubsubClientComu` 於斷線(`close`,只在曾上線後記一次)時記下當時之等待者 id;其後重連之 connack `sessionPresent` 為 `false` 時,該等請求 reject 固定字串 `'connection lost'`(不待逾時,`timeout` 為 `0` 亦然);`sessionPresent` 為 `true` 者照常等待補收.斷線期間才發出之請求不在其內.判定依 `sessionPresent`,故**指定 clientId 而 broker 遺失 session**(如換 storage 重啟)者同樣 reject——為裁示 R4b 之一般化(以 broker 實際是否保留 session 為準,而非以有無 clientId 推論).
-  - 內部掛鉤:`WPubsubClient` 於 `connect` 事件先呼叫 `inner.onConnect(sessionPresent)`(mqtt.js 之 connack)、於 `close` 呼叫 `inner.onClose()`,皆早於對外事件之派發;`inner` 經 `src/clientInner.mjs` 之 `WeakMap` 取得,不屬公開介面.
+  - `WPubsubClientComu` 於斷線當下(mqtt.js 之 `offline` 或 `close`,先到者;只在原為上線時記一次,先於對外事件)記下當時之等待者 id;其後重連之 connack 為接受而 `sessionPresent` 為 `false` 時,該等請求 reject 固定字串 `'connection lost'`(不待逾時,`timeout` 為 `0` 亦然);`sessionPresent` 為 `true` 者照常等待補收.斷線期間才發出之請求(含於 `offline`、`close` 監聽器內呼叫者)不在其內.判定依 `sessionPresent`,故**指定 clientId 而 broker 遺失 session**(如換 storage 重啟)者同樣 reject——為裁示 R4b 之一般化(以 broker 實際是否保留 session 為準,而非以有無 clientId 推論).
+  - 內部掛鉤:`WPubsubClient` 於 mqtt.js 之 `packetreceive`(CONNACK 為接受而 `sessionPresent` 為 `false`)呼叫 `inner.onSessionNone()`(先於 mqtt.js 重送暫存,R-COMU-10)、於 `setOffline`(`offline`、`close` 監聽內)呼叫 `inner.onOffline()`,皆早於對外事件之派發;`inner` 經 `src/clientInner.mjs` 之 `WeakMap` 取得,不屬公開介面.
 - why:修前一律 `clean: false`,未給 clientId 者每次產生新 id,結束後之 session 永不回來,broker 持續替其排隊他人之請求與回應(死 session 成長);改 clean session 後,自動 id 者斷線期間之回應不會再送達,等待者若不了結即懸至逾時(`timeout` 為 `0` 則永久).
 - 風險(README 載明):`'connection lost'` 之請求可能已被服務端執行;重試非冪等之服務可能重複執行.
 - 不做(主控裁示):不清理既有 storage 內之舊 session(R8a;README 建議升版時清空 storage);指定 clientId 而永不回來之死 session(R7a,state〈已知缺口〉).
-- 盤點:Grep `clean: bAutoId` 於 `src/WPubsubClient.mjs`(須 1);Grep `inner\.onConnect\(|inner\.onClose\(`(各 1,分別在 `connect`、`close` 監聽內、對外 `emit` 之前);Grep `pm\.reject\('connection lost'\)` 於 `src/WPubsubClientComu.mjs`(須 1).
-- 站點(行號 2026-12-12):`src/WPubsubClient.mjs:218-235`(讀取、`clean`)、`:289-290`(`onConnect`)、`:451-452`(`onClose`);`src/WPubsubClientComu.mjs:165-188`(`bOnline`、`idsLost`、兩掛鉤).
+- 盤點:Grep `clean: bAutoId` 於 `src/WPubsubClient.mjs`(須 1);Grep `inner\.onSessionNone\(|inner\.onOffline\(`(各 1,分別在 `packetreceive` 監聽、`setOffline` 內);Grep `setOffline\(\)` 於 `src/WPubsubClient.mjs`(須 2:`offline`、`close` 監聽之第一步);Grep `settle\(false, 'connection lost'\)` 於 `src/WPubsubClientComu.mjs`(須 1).
+- 站點:`src/WPubsubClient.mjs`(`clientId` 之讀取與 `clean`、`packetreceive`、`setOffline`)、`src/WPubsubClientComu.mjs`(`idsLost`、`inner.onOffline`、`inner.onSessionNone`).
 - 測試:`test/api-session.test.mjs`(埠 8777;以 `captureBroker` 讀 broker 之 client 與持久化之訂閱、`capturePersistence` 數排隊)T-SESS-01(未給者 `clean`、結束後不留訂閱;對照有給者保留)、02(未給之呼叫端結束後不被排入他人之請求與回應)、03(有給之呼叫端結束後只留收件 topic 之訂閱、不隨他人流量成長)、04(未給者短暫斷線期間之訊息不補收)、05(無 session 之重連使斷線前之等待者 reject `'connection lost'`,`timeout:0` 亦然;斷線期間發出者照常;對照有給者補收而不 reject)、07(有給 clientId 而 broker 已無其 session〔斷線期間移除其持久訂閱,重連之 connack `sessionPresent` 為 `false`〕:斷線前之等待者亦 reject `'connection lost'`,其後調用照常;殺「以有無給 clientId 推論」之變異)、08(未給 clientId 之提供者以 clean session 連線,結束後不留請求 topic 之持久訂閱、不被排入他人之請求;對照有給者保留).07、08 為 2026-12-11 外審補案;06 見 R-COMU-08.
 
 ### R-HANDLE-01 `opt.handleMessage`:處理函數了結且成功後才向 broker 確認(2026-12-16 新增,排程第 1282 項)
 
 - 規則(需求:使用端把訊息處理完〔如寫入收件匣〕才確認,處理中當掉、斷線或處理失敗者由 broker 重送):
   1. 讀取見 R-OPT-02.未給、`undefined`、`null` 時不掛任何覆寫,收訊與確認時點(收到即確認)與前版相同.
-  2. 給了才覆寫 mqtt.js 兩處掛點:`client.handleMessage`(呼叫處理函數,回呼後才確認)與 `client.options.customHandleAcks`(該封包須跳過者,於送 PUBREC、派發 `message` 前以錯誤回呼).依賴 mqtt 5.17.0 起之結構(5.18.0 核對仍成立;5.18.0 只改 QoS 1 給非 0 原因碼時直接回 PUBACK 而不派發,本套件以錯誤回呼跳過、不給原因碼,不受影響):`handlers/publish.js`(QoS 1:`customHandleAcks` → `message` → `handleMessage` → PUBACK;QoS 2:`customHandleAcks` → 記入 `incomingStore` → PUBREC;QoS 0:`message` → `handleMessage`)、`handlers/pubrel.js`(`message` → `handleMessage` → 刪記錄、PUBCOMP)、`client.js` 之封包佇列(前一封包回呼後才取下一個).升級 mqtt 時須跑本規則之測試.
-  3. 引數與同一則 `message` 事件之值相同:`message` 監聽器以 `WeakMap`(封包 → `{ topic, message }`,非本套件格式者另有 `raw`〔R-MSG-01〕)記下,`handleMessage` 取用;取不到(該則被跳過)即回呼跳過標記.事件與處理函數各給一份淺層副本(2026-12-29 ps1765),改寫事件物件之鍵不影響處理函數所得.
+  2. 給了才覆寫 mqtt.js 兩處掛點:`client.handleMessage`(呼叫處理函數,回呼後才確認)與 `client.options.customHandleAcks`(該封包須跳過者,於送 PUBREC、派發 `message` 前以錯誤回呼).依賴 mqtt 5.17.0 起之結構(5.18.0、5.18.1 核對仍成立〔後者之 `handlers/` 與前者逐檔相同〕;5.18.0 只改 QoS 1 給非 0 原因碼時直接回 PUBACK 而不派發,本套件以錯誤回呼跳過、不給原因碼,不受影響):`handlers/publish.js`(QoS 1:`customHandleAcks` → `message` → `handleMessage` → PUBACK;QoS 2:`customHandleAcks` → 記入 `incomingStore` → PUBREC;QoS 0:`message` → `handleMessage`)、`handlers/pubrel.js`(`message` → `handleMessage` → 刪記錄、PUBCOMP)、`client.js` 之封包佇列(前一封包回呼後才取下一個).升級 mqtt 時須跑本規則之測試.
+  3. 引數與同一則 `message` 事件之值相同:`message` 監聽器以 `WeakMap`(封包 → `{ topic, message }`,非本套件格式者另有 `raw`〔R-MSG-01〕)記下,`handleMessage` 取用;取不到(該則被跳過)即回呼跳過標記.事件與處理函數各給一份副本:物件各一份(改寫事件物件之鍵不影響處理函數所得),`raw` 之位元組亦各一份(2026-12-29 ps1925;就地改寫互不影響),後者只在 `message` 監聽器與處理函數並存時多複製一次.`message` 為物件者仍為同一參照;同一事件之各監聽器共用同一物件.
   4. 回呼 mqtt.js 至多一次:成功且未 `clear()` 送確認;失敗或 `clear()` 後不確認、續處理下一封包(跳過標記 `errSkip` 以同一參照辨識,不對外派 `error`).失敗值經 `genReportListenerError`(R-EVENT-03)交出.
   5. 「呼叫開始時之連線仍是目前之連線」以呼叫開始時取得之 `client.stream` 比對(重連即換新物件).只有同一 stream、未 `clear()`、未銷毀之 QoS 1/2 失敗才排定斷線;QoS 0 只通報.
   6. 斷線時機(`planDrop`):**不立即**斷開.立即斷開時 broker 依原順序重送,恆失敗之則排在前面者,其後各則每次都隨連線被捨棄而永不處理(實測,T-HM-10 之 m1／m2 恆失敗案於立即斷線版紅).作法:該連線之處理函數了結後 200 ms 內沒有下一次呼叫即斷(`done()` 可能於 `callback` 內同步交付下一封包,已有呼叫進行中者不排定);持續收訊時自失敗起 `max(1000, 5×timeReconnect)` ms(上限 2147483647)後,於目前呼叫了結時(當下無呼叫者立即)**停止交付本連線其後之 QoS 1/2**(`endDrop`),200 ms 後才斷開——PUBACK 由 mqtt-packet 以 `cork`、次一輪 `uncork` 寫出,於 `callback` 之後同步 `destroy()` 會丟掉已成功者之確認(T-HM-17 於修前版紅);`close`、`clear()` 撤銷.

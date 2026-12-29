@@ -155,6 +155,18 @@ describe('api-publish-guard', function() {
         }
     })
 
+    it('T-PG-20: 已連線者clear()後, 於其close監聽器內呼叫者屬連線已關閉: 皆reject exceeded attemptNum', async function() {
+        let srv = await newServer()
+        let { wpc } = await newClient(srv.port, 'pg-20')
+        let pms = []
+        wpc.once('close', () => {
+            pms = badCalls.map(([desc, f]) => expectReject(f(wpc), 2000, desc))
+        })
+        await wpc.clear()
+        assert.ok(pms.length > 0, '前提: close監聽器已被呼叫')
+        assert.deepStrictEqual(await Promise.all(pms), badCalls.map(() => 'exceeded attemptNum'))
+    })
+
     it('T-PG-04: 服務調用用戶端clear()之後, reqServiceFunc不論引數是否有效皆reject client cleared; 不讀取optReq、不編碼input', async function() {
         let c = await newOffline(WPubsubClientComu, 'pg-svc', [])
         await c.clear()
@@ -320,6 +332,145 @@ describe('api-publish-guard', function() {
         assert.strictEqual(await expectReject(req.reqServiceFunc('pg-svc', 'f', 2000), 10000, '成功值逾上限'), msgSize('result'))
         assert.strictEqual(await expectReject(req.reqServiceFunc('pg-svc', 'f', 'bad'), 10000, '拒絕值逾上限'), msgSize('reason'))
         assert.deepStrictEqual(srv.errors, [])
+    })
+
+    //spySizes, 記錄交給mqtt.js之各發布之線上大小(依wireSize另行計算); 回傳取某主題最後一則大小之函數
+    let spySizes = () => {
+        let rs = []
+        let orig = mqtt.MqttClient.prototype.publish
+        mqtt.MqttClient.prototype.publish = function(topic, payload, o, ...rest) {
+            rs.push({ topic, size: wireSize(topic, payload, o.qos) })
+            return orig.call(this, topic, payload, o, ...rest)
+        }
+        closers.push(() => {
+            mqtt.MqttClient.prototype.publish = orig
+        })
+        return (topic) => rs.filter((r) => r.topic === topic).at(-1).size
+    }
+
+    it('T-PG-19: 服務調用之大小界線: 請求與回應之封包恰為上限者送達, 多1位元組者得固定訊息; 固定訊息之封包恰為上限者回覆, 多1位元組者不送出', async function() {
+        let srv = await newServer()
+        let sizeOf = spySizes()
+        let base = { url, port: srv.port, token, timeReconnect: 100 }
+        let newSvc = async(k, maxMessageBytes) => { //服務名稱與clientId皆等長, 使封包大小只隨內容而變
+            let svc = track(new WPubsubClientComu(`pg-19${k}`, ['f'], { ...base, clientId: `pg-19-s${k}`, maxMessageBytes }))
+            svc.on('procFun', ({ input, pm }) => pm.resolve('r'.repeat(typeof input === 'string' ? input.length : input)))
+            await waitServerSubscribed(srv, `pg-19-s${k}`, `pg-19${k}:f`)
+        }
+        let newReq = (k, maxMessageBytes) => track(new WPubsubClientComu('', [], { ...base, clientId: `pg-19-r${k}`, maxMessageBytes }))
+        let call = (req, k, input, o = {}) => guardPm(req.reqServiceFunc(`pg-19${k}`, 'f', input, { timeout: 20000, ...o }).catch((err) => `reject ${err}`), 15000, '請求')
+
+        //量得內容以外之大小(id等長)
+        await newSvc('a')
+        let req = newReq('0')
+        assert.strictEqual(await call(req, 'a', 'x'.repeat(200)), 'r'.repeat(200))
+        let nIn = 1000 - (sizeOf('pg-19a:f') - 200)
+        let nOut = 1000 - (sizeOf('wpubsub/res/pg-19-r0') - 200)
+
+        //請求
+        let reqLimit = newReq('1', 1000)
+        assert.strictEqual(await call(reqLimit, 'a', 'x'.repeat(nIn)), 'r'.repeat(nIn))
+        assert.strictEqual(sizeOf('pg-19a:f'), 1000, '前提: 請求恰為上限')
+        assert.strictEqual(await call(reqLimit, 'a', 'x'.repeat(nIn + 1)), `reject ${msgSize('input')}`)
+
+        //回應
+        await newSvc('b', 1000)
+        assert.strictEqual(await call(req, 'b', nOut), 'r'.repeat(nOut))
+        assert.strictEqual(sizeOf('wpubsub/res/pg-19-r0'), 1000, '前提: 回應恰為上限')
+        assert.strictEqual(await call(req, 'b', nOut + 1), `reject ${msgSize('result')}`)
+
+        //固定訊息
+        let sizeMsg = sizeOf('wpubsub/res/pg-19-r0')
+        await newSvc('c', sizeMsg)
+        assert.strictEqual(await call(req, 'c', 2000), `reject ${msgSize('result')}`)
+        await newSvc('d', sizeMsg - 1)
+        let cap = captureLog()
+        try {
+            assert.strictEqual(await call(req, 'd', 2000, { timeout: 1000 }), 'reject request timeout')
+            await cap.waitText(msgSize('msg'))
+        }
+        finally {
+            cap.restore()
+        }
+        assert.deepStrictEqual(srv.errors, [])
+    })
+
+    //spyEncode, 記錄本套件封裝之序列化(次數)、編碼所得之位元組、交給mqtt.js之payload
+    let spyEncode = () => {
+        let r = { nJson: 0, encoded: [], sent: [] }
+        let origJson = JSON.stringify
+        let origEncode = TextEncoder.prototype.encode
+        let origPub = mqtt.MqttClient.prototype.publish
+        JSON.stringify = function(v, ...rest) {
+            if (v !== null && typeof v === 'object' && Object.hasOwn(v, '__msg__')) {
+                r.nJson++
+            }
+            return origJson.call(this, v, ...rest)
+        }
+        TextEncoder.prototype.encode = function(s) {
+            let u8 = origEncode.call(this, s)
+            if (String(s).startsWith('{"__msg__"')) {
+                r.encoded.push(u8)
+            }
+            return u8
+        }
+        mqtt.MqttClient.prototype.publish = function(topic, payload, ...rest) {
+            r.sent.push(payload)
+            return origPub.call(this, topic, payload, ...rest)
+        }
+        r.restore = () => {
+            JSON.stringify = origJson
+            TextEncoder.prototype.encode = origEncode
+            mqtt.MqttClient.prototype.publish = origPub
+        }
+        return r
+    }
+
+    it('T-PG-17: 每則訊息只序列化與編碼一次, 判定大小與交給mqtt.js者為同一份位元組: 發布、請求、回應皆同', async function() {
+        let srv = await newServer()
+        let svc = track(new WPubsubClientComu('pg-svc17', ['f'], { url, port: srv.port, token, clientId: 'pg-17-svc', timeReconnect: 100 }))
+        svc.on('procFun', ({ input, pm }) => pm.resolve(input))
+        await waitServerSubscribed(srv, 'pg-17-svc', 'pg-svc17:f')
+        let req = track(new WPubsubClientComu('', [], { url, port: srv.port, token, clientId: 'pg-17-req', timeReconnect: 100 }))
+        await waitEvent(req, 'connect')
+        for (let [desc, f, n] of [
+            ['發布', () => req.publish('pg/17', { a: '中文' }, 1), 1],
+            ['請求與回應', () => req.reqServiceFunc('pg-svc17', 'f', { a: '中文' }), 2],
+        ]) {
+            let spy = spyEncode()
+            try {
+                await guardPm(f(), 10000, desc)
+            }
+            finally {
+                spy.restore()
+            }
+            assert.deepStrictEqual([spy.nJson, spy.encoded.length, spy.sent.length], [n, n, n], desc)
+            assert.ok(spy.sent.every((u8, i) => u8 === spy.encoded[i]), `${desc}: 送出者須為編碼所得之同一份`)
+        }
+    })
+
+    it('T-PG-18: 回應逾提供者之上限而固定訊息亦逾者不送出, 只記錄固定訊息, 連線仍在; 呼叫端依逾時了結', async function() {
+        let srv = await newServer()
+        let svc = track(new WPubsubClientComu('pg-svc18', ['f'], { url, port: srv.port, token, clientId: 'pg-18-svc', timeReconnect: 100, maxMessageBytes: 100 }))
+        let nClose = 0
+        svc.on('close', () => nClose++)
+        svc.on('procFun', ({ pm }) => pm.resolve('SECRET'.repeat(100)))
+        await waitServerSubscribed(srv, 'pg-18-svc', 'pg-svc18:f')
+        let req = track(new WPubsubClientComu('', [], { url, port: srv.port, token, clientId: 'pg-18-req', timeReconnect: 100 }))
+        let topics = spyPublish()
+        let cap = captureLog()
+        try {
+            let pm = expectReject(req.reqServiceFunc('pg-svc18', 'f', 1, { timeout: 1000 }), 10000, '回應逾上限')
+            await cap.waitText(msgSize('msg'))
+            assert.strictEqual(await pm, 'request timeout')
+        }
+        finally {
+            cap.restore()
+        }
+        assert.ok(!cap.texts.some((s) => s.includes('SECRET')))
+        assert.deepStrictEqual(topics, ['pg-svc18:f'])
+        assert.strictEqual(await guardPm(svc.publish('pg/18', 1), 10000, '其後之發布'), 'done')
+        assert.strictEqual(nClose, 0)
     })
 
     //---- R-CLIENT-13: 字串格式 ----

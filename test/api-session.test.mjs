@@ -1,4 +1,5 @@
 import assert from 'assert'
+import mqtt from 'mqtt'
 import WPubsubClientComu from '../src/WPubsubClientComu.mjs'
 import {
     guardPm,
@@ -349,14 +350,14 @@ describe('api-session', function() {
             return origAuth.call(this, client, sub, cb)
         }
 
-        //記錄C發布之請求(請求topic為svc-s6:f)
+        //記錄交給mqtt.js之請求(請求topic為svc-s6:f, 只有C發布)
         let reqPubs = 0
-        let origPub = C.publish
-        C.publish = (...args) => {
-            if (args[0] === 'svc-s6:f') {
+        let origPub = mqtt.MqttClient.prototype.publish
+        mqtt.MqttClient.prototype.publish = function(topic, ...rest) {
+            if (topic === 'svc-s6:f') {
                 reqPubs++
             }
-            return origPub(...args)
+            return origPub.call(this, topic, ...rest)
         }
 
         try {
@@ -378,7 +379,7 @@ describe('api-session', function() {
         }
         finally {
             broker.authorizeSubscribe = origAuth
-            C.publish = origPub
+            mqtt.MqttClient.prototype.publish = origPub
         }
     })
 

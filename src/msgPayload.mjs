@@ -9,13 +9,13 @@ let keyMsg = '__msg__'
 let textNone = '{}'
 
 
-//encodeMsg, 發布值 → payload字串; 不可序列化者(循環參考、BigInt等)由JSON.stringify拋錯
+//encodeMsg, 發布值 → payload之UTF-8位元組(Uint8Array): 判定大小與送出用同一份, 每則訊息只編碼一次; 不可序列化者(循環參考、BigInt等)由JSON.stringify拋錯
 function encodeMsg(msg) {
-    return JSON.stringify({ [keyMsg]: msg })
+    return new TextEncoder().encode(JSON.stringify({ [keyMsg]: msg }))
 }
 
 
-//decodeMsg, payload(位元組) → 收訊事件之內容: 本套件格式者為{ message: <值> }; 其餘(非JSON、或JSON而無自有之__msg__鍵)為{ message: '', raw }, raw為payload位元組之副本(Uint8Array), 改寫它不影響其他收訊者
+//decodeMsg, payload(位元組) → 收訊事件之內容: 本套件格式者為{ message: <值> }; 其餘(非JSON、或JSON而無自有之__msg__鍵)為{ message: '', raw }, raw為payload位元組之副本(Uint8Array), 改寫它不影響送往他人之內容
 //不輸出任何內容(含解析錯誤之訊息)於主控台
 function decodeMsg(payload) {
     let text = payload.toString()

@@ -1,4 +1,5 @@
 import assert from 'assert'
+import mqtt from 'mqtt'
 import WPubsubClientComu from '../src/WPubsubClientComu.mjs'
 import {
     guardPm,
@@ -253,18 +254,18 @@ describe('api-comu-iso', function() {
         let M = 'invalid serviceName: must be a string not starting with wpubsub/'
         let req = await newComu('svc01-req-svc', [], 'svc01-req')
 
-        //記錄本呼叫端之subscribe與publish
+        //記錄交給mqtt.js之訂閱與發布
         let subs = []
         let pubs = []
-        let origSub = req.subscribe
-        let origPub = req.publish
-        req.subscribe = (...args) => {
-            subs.push(args[0])
-            return origSub(...args)
+        let origSub = mqtt.MqttClient.prototype.subscribe
+        let origPub = mqtt.MqttClient.prototype.publish
+        mqtt.MqttClient.prototype.subscribe = function(topic, ...rest) {
+            subs.push(topic)
+            return origSub.call(this, topic, ...rest)
         }
-        req.publish = (...args) => {
-            pubs.push(args[0])
-            return origPub(...args)
+        mqtt.MqttClient.prototype.publish = function(topic, ...rest) {
+            pubs.push(topic)
+            return origPub.call(this, topic, ...rest)
         }
         try {
             //'wpubsub/res/svc01-victim'組出之請求topic即clientId為'svc01-victim:f'者之收件topic
@@ -272,13 +273,15 @@ describe('api-comu-iso', function() {
                 let r = await expectReject(req.reqServiceFunc(name, 'f', { k: 1 }, { timeout: 3000 }), 10000, `serviceName=${name}`)
                 assert.ok(r === M, `serviceName=${name}: 應reject「${M}」, 實得「${String(r)}」`)
             }
+            assert.strict.deepStrictEqual([subs, pubs], [[], []], '保留前綴之serviceName不得訂閱亦不得發布')
+            //對照: 照常之發布確由本處記錄
+            await guardPm(req.publish('t/svc01-b', 1, 2), 15000, '對照之發布')
+            assert.strict.deepStrictEqual(pubs, ['t/svc01-b'])
         }
         finally {
-            req.subscribe = origSub
-            req.publish = origPub
+            mqtt.MqttClient.prototype.subscribe = origSub
+            mqtt.MqttClient.prototype.publish = origPub
         }
-        assert.strict.deepStrictEqual(subs, [], '保留前綴之serviceName不得訂閱')
-        assert.strict.deepStrictEqual(pubs, [], '保留前綴之serviceName不得發布')
 
         //未以wpubsub/開頭者(無斜線、大小寫不同)照常: 提供者建構接受, 調用返回
         for (let [i, name] of ['wpubsub', 'WPUBSUB/x'].entries()) {

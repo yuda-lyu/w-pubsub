@@ -1,7 +1,6 @@
 import mqtt from 'mqtt'
 // import mqtt from 'mqtt/build/index.js' //nodejs執行時真正入口, 為package.json內main, 但因路徑與自動補.js導致錯誤無法使用
 // import mqtt from '../node_modules/mqtt/build/index.js' //nodejs執行時真正入口, 為package.json內main, 因新版import模組無法識別.js會再另外補.js, 以及相對路徑無法識別問題, 故須改用此格式import
-import get from 'lodash-es/get.js'
 import isestr from 'wsemi/src/isestr.mjs'
 import isstr from 'wsemi/src/isstr.mjs'
 import isPlainObj from 'wsemi/src/isPlainObj.mjs'
@@ -82,9 +81,9 @@ function errTopicStr(topic) {
 
 //getPubSize, PUBLISH封包之線上大小(位元組, 含固定標頭; MQTT 3.1.1), 算法同伺服器端判定opt.maxMessageBytes所用者:
 //1位元組類型 + 剩餘長度欄(每7位元1位元組) + 剩餘長度(主題長度欄2 + 主題 + QoS 1/2之封包識別碼2 + payload)
+//payload為encodeMsg所得之位元組, 即送出者
 function getPubSize(topic, payload, qos) {
-    let len = (s) => new TextEncoder().encode(s).length
-    let n = 2 + len(topic) + (qos > 0 ? 2 : 0) + len(payload)
+    let n = 2 + new TextEncoder().encode(topic).length + (qos > 0 ? 2 : 0) + payload.length
     let nLen = 1
     for (let r = n; r >= 128; r = Math.floor(r / 128)) {
         nLen++
@@ -120,10 +119,10 @@ function isQos(v) {
 
 
 //errTopicSub, subscribe之topic引數須為非空字串、非空字串之陣列, 或{主題:{qos}}之一般物件(isPlainObj; 鍵為非空字串, 值為一般物件且其qos為0、1或2), 否則回固定訊息(陣列之項帶索引, 不含引數之值), 合格者回空字串; 先於errTopicStr檢查
-//物件形式之鍵resubscribe為mqtt.js之旗標(非主題), 不檢查; 各主題選項之其餘鍵(nl, rap, rh等)不檢查
+//各主題選項之其餘鍵(nl, rap, rh等)不檢查
 //mqtt.js對空字串、包裝字串、陣列之空字串項與包裝字串項、物件之空鍵、值非一般物件(含{}、數字、字串、布林、陣列、函數)或qos非數字之選項、類陣列物件產生無效之訂閱清單, mqtt-packet銷毀連線(該呼叫reject Connection closed,
 //且訂閱清單已記入mqtt.js之重訂清單, 每次重連都再送出而反覆斷線), null、undefined與陣列之非字串項則以原生TypeError reject, 數字、布林、Date、Map等以Error reject, 故不交給mqtt.js
-//topic為snapTopic之副本; 陣列之空洞(該索引無值)與非字串項同為無效項; 空陣列與無主題之物件({}、僅有resubscribe)不在此檢查(mqtt.js以Error reject, 不送出, 連線不中斷)
+//topic為snapTopic之副本; 陣列之空洞(該索引無值)與非字串項同為無效項; 空陣列與空物件{}不在此檢查(mqtt.js以Error reject, 不送出, 連線不中斷)
 function errTopicSub(topic) {
     if (isstr(topic)) {
         return isestr(topic) ? '' : 'invalid topic: must be a non-empty string'
@@ -138,9 +137,6 @@ function errTopicSub(topic) {
     }
     if (isPlainObj(topic)) {
         for (let [k, v] of Object.entries(topic)) {
-            if (k === 'resubscribe') {
-                continue
-            }
             if (!isestr(k)) {
                 return 'invalid topic: must be a non-empty string'
             }
@@ -183,13 +179,13 @@ function errSubQos(topic, qos) {
  * `subscribe`、`unsubscribe` 之 topic（字串、字串陣列；`subscribe` 另可為 `{ 主題: { qos } }` 物件）任一主題之 UTF-8 長度超過 65535 位元組時，整批不送出，於等待上線前 reject 固定字串
  * `'invalid topic: must be a string of at most 65535 bytes'`（陣列帶索引：`'invalid topic[1]: ...'`），不含主題本身。主題清單（陣列之項、物件之鍵）與各主題之選項（物件之值）取呼叫當下之副本，其後增刪或改寫不影響送出之內容。
  *
- * `subscribe` 之 topic 只收非空字串、非空字串之陣列，或 `{ 主題: { qos } }` 之一般物件（鍵為非空字串，值為一般物件且其 `qos` 為 0、1 或 2；其餘選項鍵不檢查，mqtt.js 之旗標鍵 `resubscribe` 不是主題）；
+ * `subscribe` 之 topic 只收非空字串、非空字串之陣列，或 `{ 主題: { qos } }` 之一般物件（鍵為非空字串，值為一般物件且其 `qos` 為 0、1 或 2；其餘選項鍵不檢查）；
  * 第 2 引數 `qos` 須為 0、1 或 2（未給為 2；只用於字串與字串陣列形式，物件形式以各主題之 `qos` 為準而不檢查此引數）。mqtt.js 對其餘引數不報錯：多數產生無效之訂閱封包而使連線被銷毀並反覆重連，`qos` 為 3、-1、1.5、NaN 者則靜默以 QoS 0 訂閱，故於等待上線前即 reject 固定字串、整批不送出、連線不中斷，訊息不含引數之值：
  * topic 非字串、陣列與一般物件者（數字、布林、bigint、symbol、函數、包裝字串、`Date`、`Map`、`Set`、類別實例、`null`、`undefined`）reject
  * `'invalid topic: must be a string, an array of strings or a { topic: { qos } } object'`；空字串或物件之空鍵 reject `'invalid topic: must be a non-empty string'`；
  * 陣列之項非非空字串（含空洞）reject `'invalid topic[1]: must be a non-empty string'`（帶索引）；物件之值非一般物件（`null`、`undefined`、原始值、陣列、函數）或其 `qos` 非 0、1、2（含未給）reject
  * `'invalid topic: must be an object whose values are objects with qos 0, 1 or 2'`；`qos` 引數無效 reject `'invalid qos: must be one of 0, 1, 2'`。檢查依序為型別與選項、超長、`qos` 引數；
- * 空陣列與無主題之物件（`{}`、僅有 `resubscribe`）維持由 mqtt.js 以 Error reject（不送出、連線不中斷；尚未上線時先等待上線，萬用字元位置不合之主題如 `a#b` 亦由 mqtt.js 判定）。
+ * 空陣列與空物件 `{}` 維持由 mqtt.js 以 Error reject（不送出、連線不中斷；尚未上線時先等待上線，萬用字元位置不合之主題如 `a#b` 亦由 mqtt.js 判定）。
  *
  * `unsubscribe` 之 topic 只收非空字串或非空字串之陣列（mqtt.js 之取消訂閱不收 `subscribe` 之 `{ 主題: { qos } }` 物件形式，給了會使連線被中斷）：
  * 非字串且非陣列者（物件、數字、布林、bigint、symbol、函數、包裝字串、類陣列物件、`Date`、`Map`、`null`、`undefined`）reject 固定字串
@@ -212,7 +208,7 @@ function errSubQos(topic, qos) {
  * 未指定者自動產生 clientId 並以 clean session 連線（重連時不續用舊 session：斷線期間發布之訊息不補收，結束後 broker 不保留其訂閱與排隊）。
  *
  * 處理函數（`opt.handleMessage`，須搭配 `opt.clientId`）：給了即改為「處理函數了結且成功後才向 broker 確認」（QoS 1 之 PUBACK、QoS 2 之 PUBCOMP；QoS 0 無確認），未給者收到即確認。
- * 每收到一則訊息以 `{ topic, message }`（與同一則 `message` 事件之值相同，非本套件格式者亦帶 `raw`；`message` 事件先派發）呼叫一次；同步回傳非 thenable 或 thenable 兌現為成功。
+ * 每收到一則訊息以 `{ topic, message }`（與同一則 `message` 事件之值相同，非本套件格式者亦帶 `raw`，兩者各得一份位元組，就地改寫互不影響；`message` 事件先派發）呼叫一次；同步回傳非 thenable 或 thenable 兌現為成功。
  * 同一連線上依序處理：處理函數未了結前，其後收到之任何封包（含本端發布、訂閱之確認）皆不處理，故勿在其中等待同一用戶端之 `publish`（QoS 1/2）、`subscribe`、`unsubscribe`。
  * 同步拋錯或 thenable 被拒絕為失敗：拋出值原樣交給 `error` 監聽者（無則經診斷出口）；QoS 1/2 不確認，待同一連線上其後已送達之訊息處理完才斷線（連續 200 毫秒沒有下一次呼叫；持續收訊時，於失敗後滿 `max(1000, 5 × timeReconnect)` 毫秒時正在執行之呼叫了結時）、依 `timeReconnect` 重連，broker 重送本則（QoS 0 只通報）。
  * 處理中連線已結束者（斷線、broker 重啟、keepalive 逾時），重連後本則再次呼叫處理函數（前一次呼叫可能尚未了結），故處理函數須冪等；前一次呼叫其後成功者，僅於同一則正在新連線上再次處理時確認之，其餘不送確認而由重送之呼叫確認。
@@ -388,8 +384,8 @@ function WPubsubClient(opt = {}) {
     //waiters, 尚未了結之等待上線者{ wake, abort }: 上線時逐一wake, clear()時逐一abort; 不經對外之事件物件(使用端移除監聽器或自行派發事件皆不影響)
     let waiters = new Set()
 
-    //inner, 套件內部用之資訊與掛鉤(不屬公開介面): 實際之clientId; waitOnline、errMsgSize於下方定義後掛上; onConnect(sessionPresent)、onClose、onMessage({ topic, message })由WPubsubClientComu掛上
-    let inner = { clientId, waiters, waitOnline: null, errMsgSize: null, onConnect: null, onClose: null, onMessage: null }
+    //inner, 套件內部用之資訊與掛鉤(不屬公開介面): 實際之clientId; waitOnline、errMsgSize、deliver於下方定義後掛上; onOffline(斷線當下)、onSessionNone(重連而broker未保留session)、onMessage({ topic, message })由WPubsubClientComu掛上
+    let inner = { clientId, waiters, waitOnline: null, errMsgSize: null, deliver: null, onOffline: null, onSessionNone: null, onMessage: null }
     clientInner.set(ev, inner)
 
     //emit, 對外事件一律由此派發(wsemi evEmit): 逐一呼叫監聽器, 一個監聽器同步拋錯或其回傳之Promise被reject, 不影響其後之監聽器與本套件其後之處理(收訊、重連、clear);
@@ -427,7 +423,8 @@ function WPubsubClient(opt = {}) {
     //waitOnline, 事件驅動等待上線(不輪詢): 已online則立即繼續, 否則登記於waiters, 於上線(mqtt.js之connect事件)當下即繼續(多個等待者皆被喚醒); 登記與逾時計時器於結束時皆移除
     //超過timeWaitOnline仍未上線時reject固定字串errWaitOnline(同原waitFun); 斷線重連期間呼叫者, 於重連成功時繼續
     //clear()後不再上線: 於clear()當下仍在等待者立即reject同一字串(逾時計時器未清會使行程多活至多timeWaitOnline)
-    let waitOnline = () => {
+    //job, 服務調用之請求(見clientInner), 未給為一般之訂閱與發布: 於job.release掛上釋放函數, 請求了結時呼叫即移除計時器與登記並結束等待
+    let waitOnline = (job = null) => {
         if (online) {
             return Promise.resolve()
         }
@@ -455,17 +452,43 @@ function WPubsubClient(opt = {}) {
             //等待者只存在於offline期間, 任何上線皆已喚醒並清除本計時器, 故逾時時必為未上線
             timer = setTimeout(waiter.abort, timeWaitOnline)
             waiters.add(waiter)
+            if (job !== null) {
+                job.release = waiter.wake
+            }
         })
     }
-    inner.waitOnline = waitOnline
+
+    //waitOnlineJob, 服務調用之請求等待上線: 喚醒後又已離線者續等(交給mqtt.js者會由其暫存而於重連後送出); 已了結者不等, 由呼叫端以job.done判定不送出
+    let waitOnlineJob = async (job) => {
+        let bWait = () => !online && !job.done
+        while (bWait()) {
+            await waitOnline(job)
+        }
+    }
+    inner.waitOnline = waitOnlineJob
+
+    //sHeld, 已交給mqtt.js而未獲確認之服務調用請求(job)
+    let sHeld = new Set()
+
+    //packetreceive, 連線獲准(CONNACK)而broker未保留本端之session: 等待中之請求已收不到回應而了結(onSessionNone), 未獲確認者自mqtt.js之暫存移除而不重送
+    //須於此處置: mqtt.js於本事件之後才重送暫存, 重送完畢後才派發connect事件
+    //只移除服務調用之請求, 一般發布照常由mqtt.js重送; broker保留session者不移除: 其可能已記下該封包識別碼, 移除後該識別碼用於另一則時會被視為重複而不送達
+    client.on('packetreceive', (packet) => {
+        if (packet.cmd !== 'connack' || packet.returnCode !== 0 || packet.sessionPresent) {
+            return
+        }
+        if (inner.onSessionNone) {
+            inner.onSessionNone()
+        }
+        for (let job of sHeld) {
+            client.removeOutgoingMessage(job.mid)
+        }
+    })
 
     //connect
-    client.on('connect', (connack) => {
+    client.on('connect', () => {
         // console.log(`client in`, clientId)
         online = true
-        if (inner.onConnect) {
-            inner.onConnect(get(connack, 'sessionPresent', false) === true) //broker是否保留本client之session
-        }
         for (let waiter of [...waiters]) { //先喚醒等待上線者, 不受對外connect監聽器之數量與其拋錯影響
             waiter.wake()
         }
@@ -575,7 +598,7 @@ function WPubsubClient(opt = {}) {
     //sInflight, 尚未了結之publish之abort函數
     let sInflight = new Set()
 
-    //errMsgSize, 封包大小超過opt.maxMessageBytes者之固定訊息, 未超過回空字串; name為訊息中之引數名稱(由WPubsubClientComu判定請求與回應時為input、result、reason)
+    //errMsgSize, 封包大小超過opt.maxMessageBytes者之固定訊息, 未超過回空字串; payload為encodeMsg所得之位元組; name為訊息中之引數名稱(由WPubsubClientComu判定請求與回應時為input、result、reason)
     let errMsgSize = (topic, payload, qos, name = 'msg') => {
         if (getPubSize(topic, payload, qos) <= maxMessageBytes) {
             return ''
@@ -583,6 +606,53 @@ function WPubsubClient(opt = {}) {
         return `invalid ${name}: must make a packet of at most opt.maxMessageBytes bytes`
     }
     inner.errMsgSize = errMsgSize
+
+    //deliver, 等待上線後交給mqtt.js, 確認後resolve 'done'; topic、payload(encodeMsg所得之位元組)、qos與大小由呼叫端先行檢查
+    //job, 服務調用之請求(見clientInner), 未給為一般發布: 已了結者不送出, 判定與交給mqtt.js之間沒有await
+    let deliver = async (topic, payload, qos, job = null) => {
+
+        //wait online, 同subscribe
+        await (job === null ? waitOnline() : waitOnlineJob(job))
+        if (bCleared) {
+            return Promise.reject(errClear)
+        }
+        if (job !== null && job.done) {
+            return
+        }
+
+        //pm
+        let pm = genPm()
+
+        //abort, clear()強制結束用戶端後mqtt.js不再呼叫回呼, 由clear()拒絕尚未了結者
+        let abort = () => {
+            pm.reject(errClear)
+        }
+        sInflight.add(abort)
+
+        //optPub, 服務調用之請求另記下其封包識別碼(mqtt.js於配置識別碼並存入暫存之當下同步呼叫cbStorePut)
+        let optPub = { qos }
+        if (job !== null) {
+            sHeld.add(job)
+            optPub.cbStorePut = () => {
+                job.mid = client.getLastMessageId()
+            }
+        }
+
+        //發布主題
+        client.publish(topic, payload, optPub, (err) => {
+            sInflight.delete(abort)
+            sHeld.delete(job)
+            if (err) {
+                pm.reject(err)
+            }
+            else {
+                pm.resolve('done')
+            }
+        })
+
+        return pm
+    }
+    inner.deliver = deliver
 
     //publish
     let publish = async (topic, msg, qos = 2) => {
@@ -615,7 +685,6 @@ function WPubsubClient(opt = {}) {
         //先於等上線: 送出者為呼叫當下之內容(其後改寫msg不影響), 不可序列化者由JSON.stringify拋錯而立即reject
         let payload = encodeMsg(msg)
         // console.log('msg', msg)
-        // console.log('payload', payload)
 
         //封包大小, 超過者不送出, 連線不中斷
         let msgBad = errMsgSize(topic, payload, qos)
@@ -623,33 +692,7 @@ function WPubsubClient(opt = {}) {
             return Promise.reject(msgBad)
         }
 
-        //wait online, 同subscribe
-        await waitOnline()
-        if (bCleared) {
-            return Promise.reject(errClear)
-        }
-
-        //pm
-        let pm = genPm()
-
-        //abort, clear()強制結束用戶端後mqtt.js不再呼叫回呼, 由clear()拒絕尚未了結者
-        let abort = () => {
-            pm.reject(errClear)
-        }
-        sInflight.add(abort)
-
-        //發布主題
-        client.publish(topic, payload, { qos }, (err) => {
-            sInflight.delete(abort)
-            if (err) {
-                pm.reject(err)
-            }
-            else {
-                pm.resolve('done')
-            }
-        })
-
-        return pm
+        return deliver(topic, payload, qos)
     }
 
     //以下errSkip、isSkip、wmMsg、fnRelease只用於有給處理函數(funHandle)者; 未給者收訊與確認時點(收到即確認)不變
@@ -832,7 +875,9 @@ function WPubsubClient(opt = {}) {
         if (inner.onMessage) { //服務調用之收訊, 先於對外事件
             inner.onMessage(m)
         }
-        emit('message', { ...m })
+        //raw, message監聽器與處理函數各得一份位元組(就地改寫互不影響), 只於兩者並存時多複製一次
+        let bCopy = m.raw !== undefined && funHandle !== null && ev.listenerCount('message') > 0
+        emit('message', bCopy ? { ...m, raw: m.raw.slice() } : { ...m })
     })
 
     // //simplifyError
@@ -856,21 +901,26 @@ function WPubsubClient(opt = {}) {
         // ev.emit('error', simplifyError(err), err)
     })
 
+    //setOffline, 斷線當下(mqtt.js先派發offline再派發close)標記離線, 原為上線者通知一次(onOffline), 先於對外事件
+    let setOffline = () => {
+        if (online && inner.onOffline) {
+            inner.onOffline()
+        }
+        online = false
+    }
+
     //offline, client判定已離線無法再與broker溝通時觸發
     client.on('offline', () => {
         // console.log(`client offline`, clientId)
-        online = false
+        setOffline()
         emitBeforeReconnect('offline')
     })
 
     //close
     client.on('close', () => {
         // console.log(`client close`, clientId)
-        online = false
+        setOffline()
         cancelDrop() //待斷之連線已結束
-        if (inner.onClose) {
-            inner.onClose()
-        }
         emit('close')
     })
 

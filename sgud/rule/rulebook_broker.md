@@ -31,10 +31,10 @@
 ### R-ARCH-05 以線上輸入為鍵之物件查表須有守門
 
 - 規則:clientId、topic、訊息 `id` 皆由對方決定,若以普通物件(`{}`)為鍵查表,`__proto__`、`constructor` 等會取到原型上之值(GHSA-52qw-whmv-87c5 之同類).須用 `Object.create(null)`、`Map`、`Object.hasOwn`,或查表前有型別/成員守門.
-- 盤點:Grep `kpPm|kpTopic` 於 `src/`;Grep `hasOwnProperty` 於 `src/`(須 1:`msgPayload.mjs` 以 `Object.prototype.hasOwnProperty.call` 判自有之 `__msg__`;不得直接呼叫物件自身之同名方法).
+- 盤點:Grep `waits\.get|kpTopic` 於 `src/`;Grep `hasOwnProperty` 於 `src/`(須 1:`msgPayload.mjs` 以 `Object.prototype.hasOwnProperty.call` 判自有之 `__msg__`;不得直接呼叫物件自身之同名方法).
 - 以外來之鍵**寫入**一般物件者見 R-COMU-04(`setOwnKey`).
 - 站點全集與判準(2026-12-05;2026-12-29 重核,不記行號):
-  - `src/WPubsubClientComu.mjs` `procOutput` 之 `get(kpPm, id, null)`,`id` 為線上輸入——**刻意不套**:查得值後以 `ispm(pm)` 守門,原型上之值非 Promise 即返回,另 `reqServiceFunc` 之 `kpPm[id]` 與 `delete kpPm[id]` 之 `id` 為本地 `genID()`;`onConnect` 內之 `id` 取自 `Object.keys(kpPm)`(本地登記之鍵),皆非線上輸入.
+  - `src/WPubsubClientComu.mjs` `procOutput` 之 `waits.get(id)`,`id` 為線上輸入——**已套**(2026-12-29 ps1925):`waits` 為 `Map`,原型上之名稱查得 `undefined` 即無等待者.
   - `src/WPubsubClientComu.mjs` `core` 之 `get(kpTopic, topic, '')`——**刻意不套**:`procInput` 已以 `topics.indexOf(topic)` 守門,`kpTopic` 之寫入鍵為本地 funcs.
   - `src/WPubsubClientComu.mjs` `procInput` 之 `get(message, 'replyTo', '')`(2026-12-11 新增)——線上輸入,只作字串判定(`isstr`、前綴、`chkClientId`),不作鍵查表;`__proto__` 等為 `replyTo` 者因不以收件前綴開頭而記錄 `invalid replyTo`.
   - 測試:`test/api-proto-key.test.mjs` R-CLIENT-01(以 6 個原型名稱為 id 發布 input/output 訊息,服務端照常回應、未誤判、未污染原型).

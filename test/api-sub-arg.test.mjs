@@ -218,6 +218,8 @@ describe('api-sub-arg', function() {
             await reject(c, () => c.wpc.subscribe({ [k]: { qos: 1 }, [k2]: make() }, 1), mOpt, `${name}(其前有有效主題)`)
         }
         await reject(c, () => c.wpc.subscribe({ length: 1, 0: k }, 1), mOpt, '類陣列物件')
+        await reject(c, () => c.wpc.subscribe({ resubscribe: true }, 1), mOpt, '名為resubscribe之主題而值為true')
+        await reject(c, () => c.wpc.subscribe({ resubscribe: true, [k]: { qos: 1 } }, 1), mOpt, '名為resubscribe之主題而值為true(其後有有效主題)')
         //選項之檢查先於長度; 既有之超長檢查維持
         let long = 'z'.repeat(65536)
         await reject(c, () => c.wpc.subscribe({ [long]: { qos: 1 }, [k]: null }, 1), mOpt, '選項無效在超長鍵之後')
@@ -266,7 +268,7 @@ describe('api-sub-arg', function() {
         await intact(c, 'qos為undefined')
     })
 
-    it('T-SUB-05: 有效之字串、字串陣列、{主題:{qos}}物件(各主題之qos、其他選項、無原型之物件、resubscribe旗標)照常訂閱且確已生效(行為保持); []、{}、僅有resubscribe旗標維持mqtt.js之Error且連線不中斷', async function() {
+    it('T-SUB-05: 有效之字串、字串陣列、{主題:{qos}}物件(各主題之qos、其他選項、無原型之物件、名為resubscribe之主題)照常訂閱且確已生效; []、{}維持mqtt.js之Error且連線不中斷', async function() {
         let c = await newClient()
         let t = (n) => `sa/v/${n}/${c.id}`
         let sub = async(arg, qos, expected, label) => {
@@ -282,22 +284,22 @@ describe('api-sub-arg', function() {
         await sub([t('a1'), t('a2')], 1, [[t('a1'), 1], [t('a2'), 1]], '字串陣列')
         //物件: 各主題之qos, 其他選項不影響(mqtt.js 3.1.1不使用)
         await sub({ [t('o1')]: { qos: 1 }, [t('o0')]: { qos: 0 }, [t('o2')]: { qos: 2, nl: true, rap: true, rh: 1 } }, 2, [[t('o1'), 1], [t('o0'), 0], [t('o2'), 2]], '物件')
-        //無原型之物件與resubscribe旗標(mqtt.js之旗標, 非主題)
+        //無原型之物件; 主題名恰為resubscribe者與其他主題相同
         let np = Object.create(null)
         np[t('np')] = { qos: 1 }
         await sub(np, 2, [[t('np'), 1]], '無原型之物件')
-        await sub({ resubscribe: true, [t('rs')]: { qos: 1 } }, 2, [[t('rs'), 1]], '含resubscribe旗標之物件')
+        await sub({ resubscribe: { qos: 1 }, [t('rs')]: { qos: 1 } }, 2, [['resubscribe', 1], [t('rs'), 1]], '含名為resubscribe之主題')
         //萬用字元
         await sub(`sa/w/+/${c.id}`, 1, [[`sa/w/+/${c.id}`, 1]], '單層萬用字元')
         //確已生效: 發布至各主題並收到(取qos 1)
-        let topics = [t('s'), t('s0'), t('s1'), t('s2'), t('a1'), t('a2'), t('o1'), t('o0'), t('o2'), t('np'), t('rs'), `sa/w/x/${c.id}`]
+        let topics = [t('s'), t('s0'), t('s1'), t('s2'), t('a1'), t('a2'), t('o1'), t('o0'), t('o2'), t('np'), t('rs'), 'resubscribe', `sa/w/x/${c.id}`]
         for (let tp of topics) {
             await guardPm(c.wpc.publish(tp, `m-${tp}`, 1), 5000, `發布至${tp}`)
         }
         await c.inbox.waitMatch((m) => topics.every((tp) => c.inbox.msgs.some((x) => x.topic === tp && x.message === `m-${tp}`)), 10000)
         await intact(c, '有效之訂閱')
-        //[]、{}、僅有resubscribe旗標: mqtt.js之既有行為(以Error reject, 不送出, 連線不中斷), 本套件不改
-        for (let [name, arg] of [['空陣列', []], ['空物件', {}], ['僅有resubscribe旗標', { resubscribe: true }]]) {
+        //[]、{}: mqtt.js之既有行為(以Error reject, 不送出, 連線不中斷), 本套件不改
+        for (let [name, arg] of [['空陣列', []], ['空物件', {}]]) {
             let before = subCount(c)
             let e = await expectReject(c.wpc.subscribe(arg, 1), 5000, name)
             assert.ok(e instanceof Error, `${name}: 應以mqtt.js之Error reject`)
