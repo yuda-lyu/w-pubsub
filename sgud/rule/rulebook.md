@@ -11,10 +11,10 @@
 | 檔 | 內容 | 條號或節 |
 |---|---|---|
 | `rulebook.md`(本檔) | 總說明、分冊索引、破壞性與非破壞性變更紀錄 | 〈三、破壞性變更紀錄〉、〈四、變更紀錄〉 |
-| `rulebook_broker.md` | broker 之建立與關閉、連續發布、訂閱數與資料量上限、保留訊息、遺囑、未設驗證之提示 | R-ARCH-01～R-ARCH-05、R-BROKER-05～R-BROKER-11、R-AUTH-02 |
+| `rulebook_broker.md` | broker 之建立與關閉、連續發布、訂閱數與資料量上限、保留訊息、遺囑、未設驗證之提示 | R-ARCH-01～R-ARCH-05、R-BROKER-05～R-BROKER-12、R-AUTH-02 |
 | `rulebook_comu.md` | 服務調用之登記、編碼、逾時、topic 分離、session、`opt.handleMessage`(測試項目 T-HM) | R-COMU-01～R-COMU-09、R-SESS-01、R-HANDLE-01 |
-| `rulebook_client.md` | 等待上線、`publish`／`subscribe`／`unsubscribe` 之引數、字串上限、`clear()` | R-CLIENT-02～R-CLIENT-10 |
-| `rulebook_option.md` | opt 檢測、console 不含憑證、事件監聽器隔離 | R-OPT-01、R-OPT-02、R-OPT-04、R-OPT-06、R-OPT-07、R-LOG-01、R-EVENT-01～R-EVENT-05 |
+| `rulebook_client.md` | 等待上線、`publish`／`subscribe`／`unsubscribe` 之引數、字串上限與格式、訊息大小上限、訊息內容之格式與 `raw`、`clear()` | R-CLIENT-02～R-CLIENT-13、R-MSG-01 |
+| `rulebook_option.md` | opt 檢測、console 不含憑證、事件監聽器隔離、內部不依賴對外事件物件 | R-OPT-01、R-OPT-02、R-OPT-04、R-OPT-06、R-OPT-07、R-LOG-01、R-EVENT-01～R-EVENT-06 |
 | `rulebook_test.md` | 測試項目(含 R-BROKER-01～R-BROKER-03、R-AUTH-01、R-PERSIST、R-RECONNECT、R-CLIENT-01)、埠與資料夾分配、改動範圍 → 測試檔、測試所依之行為、機械變異檢查 | 〈埠與資料夾分配〉、〈改動範圍 → 測試檔〉、〈測試所依之行為〉、〈機械變異檢查〉 |
 
 ## 一、程式規則(broker 與持久化)
@@ -27,6 +27,7 @@
 
 ## 三、破壞性變更紀錄
 
+- 2026-12-29(晚於 1.0.118,ps1765):①因 `clear()` 而起之 reject 值一律為字串 `'client cleared'`(原為 `Error('client disconnecting')`、`Error('Connection closed')`;連線中斷所致者不變),`clear()` 之後之呼叫先於引數檢查即 reject(R-CLIENT-09、R-CLIENT-10、R-COMU-06).②兩個用戶端新增 `opt.maxMessageBytes`,預設 104857600(原不限),超過者該次發布 reject、不送出(R-CLIENT-12).③`publish` 送出呼叫當下之內容,不可序列化者立即 reject(原皆待上線;R-CLIENT-11).④非本套件格式之訊息另帶 `raw`,解析錯誤不再輸出於主控台(R-MSG-01).⑤寫入 MQTT 字串欄位者含未配對之代理碼元即拒絕(R-CLIENT-13).⑥`WPubsubServer.clear()` 只收尾一次、一步失敗仍做完其後各步、先等監聽有結果,其後不派發 `server-listen`(R-BROKER-12).⑦服務調用:Error 之 `toJSON` 不再被呼叫、`__proto__` 鍵照送、逾時而尚未送出之請求不再送出(R-COMU-04、R-COMU-06);移除事件監聽器或自行派發事件不影響內部運作(R-EVENT-06).詳見 `README.md`〈Breaking changes (fixed reject values, client message size, foreign payloads and server `clear()`, versions after 1.0.118)〉.
 - 2026-12-24(晚於 1.0.115):①`WPubsubServer` 未設 `tokens` 者啟動時固定輸出一次警告(原無;放行不變).②用戶端送來之單一封包上限 `opt.maxMessageBytes`,預設 104857600(原不限),超過即中斷連線;通過驗證前另有固定上限 524288 位元組與 4096 次讀取(只計 CONNECT 本身).③`WPubsubClientComu` 之提供端:無 `procFun` 監聽器立即回覆 `'no procFun listener'`、逾本端 `opt.timeout` 未了結之 `pm` 回覆 `'procFun timeout'`(原皆不回覆);執行逾 5 分鐘之服務須加大提供端之 `opt.timeout` 或設 `0`.④`opt.debug` 為 `true` 時提示未宣告之選項鍵.詳見 `README.md`〈Breaking changes (startup notice, message size limits and service replies, versions after 1.0.115)〉與 R-AUTH-02、R-OPT-07、R-BROKER-11、R-COMU-09.
 - 2026-12-20(晚於 1.0.113,排程第 1423 項 pb1423):遺囑主題為空字串或含 `#`、`+`(非合法主題名),或超過 100 層之 CONNECT,改以 CONNACK returnCode 5 拒絕並以 `broker-error` 通知(原接受;前者異常斷線時照發、`#` 訂閱者收到字面主題,後者異常斷線時靜默丟棄);storage 內此類舊遺囑於清理時移除並回報(原主題非法者照發).帶此類遺囑之用戶端須改其遺囑主題.`README.md`〈Breaking changes (will messages, versions after 1.0.113)〉與 R-BROKER-10.
 - 2026-12-17(1.0.106 之後,ps1280):改用 aedes 2.1.0(原 1.2.0;修 GHSA-7rcr-g932-x8pv、GHSA-mc7q-4fqm-xcc7、GHSA-c2x5-2w4r-hm72、GHSA-pxv9-wgpm-p888),`mqtt-packet` 10;**須 Node.js ≥ 22.19**(`package.json` 之 `engines`);`WPubsubServer` 新增 `opt.maxSubscriptions`,**預設 1000**(原不限;超過者 SUBACK 128),給了而無效即拒絕建構;MQTT 5 之連線拒絕(與 1.x 之可觀察行為相同);`clear()` 於斷線中不再永不返回、`offline`／`reconnect` 監聽器內呼叫不再重連,未了結之 `publish` 以 `Error('Connection closed')` reject(原懸置);儲存格式相容(1.2.0 寫入之 LevelDB 由 2.1.0 讀出,離線之 QoS 1/2 實測送達).詳見 `README.md`〈Breaking changes (aedes 2.x and subscription limit, versions after 1.0.106)〉與 R-BROKER-06、R-BROKER-07、R-CLIENT-09.

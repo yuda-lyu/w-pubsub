@@ -1,3 +1,4 @@
+import dns from 'dns'
 import net from 'net'
 import WPubsubClient from '../../src/WPubsubClient.mjs'
 import WPubsubClientComu from '../../src/WPubsubClientComu.mjs'
@@ -154,6 +155,30 @@ let scenes = {
         obs.extra = { code: err.code }
         obs.clearMs = (await timed(wps.clear())).ms
         await new Promise((resolve) => blocker.close(resolve))
+    },
+
+    //監聽前之位址解析較慢(以替身延後, 不連外)之伺服端: 解析未完成時clear()
+    'server-slow-lookup': async() => {
+        let port = await getFreePort()
+        dns.lookup = (hostname, options, callback) => {
+            //options.all為true者之結果須為陣列, 給單一位址會使其改聽全部介面
+            let bAll = options !== null && typeof options === 'object' && options.all === true
+            setTimeout(() => (bAll ? callback(null, [{ address: '127.0.0.1', family: 4 }]) : callback(null, '127.0.0.1', 4)), 500)
+        }
+        let events = []
+        let wps = new WPubsubServer({ port, host: 'slow-host', storage: `${dir}/db`, tokens: ['t'] })
+        wps.on('server-listen', () => events.push('server-listen'))
+        wps.on('server-error', () => events.push('server-error'))
+        obs.clearMs = (await timed(wps.clear())).ms
+        let connected = await new Promise((resolve) => {
+            let s = net.connect(port, '127.0.0.1')
+            s.once('connect', () => {
+                s.destroy()
+                resolve(true)
+            })
+            s.once('error', () => resolve(false))
+        })
+        obs.extra = { connected, events }
     },
 
 }

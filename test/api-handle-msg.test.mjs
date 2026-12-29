@@ -384,7 +384,11 @@ describe('api-handle-msg', function() {
                 await rec.waitCalls(i + 1)
             }
 
-            let expected = [...msgs, '', ''].map((message) => ({ topic: 't/h04', message }))
+            //非本套件格式者另帶raw(payload位元組之副本)
+            let expected = [
+                ...msgs.map((message) => ({ topic: 't/h04', message })),
+                ...['not json {', '{"x":1}'].map((s) => ({ topic: 't/h04', message: '', raw: new Uint8Array(Buffer.from(s)) })),
+            ]
             assert.strict.deepStrictEqual(rec.calls, expected)
             assert.strict.deepStrictEqual(x.msgs, expected)
             assert.strict.deepStrictEqual(log, expected.flatMap((v) => [['event', v], ['handler', v]]))
@@ -1452,6 +1456,48 @@ describe('api-handle-msg', function() {
         assert.strict.deepStrictEqual(srv.acks.filter((a) => a.id === id).map((a) => JSON.parse(a.payload).__msg__).sort(), ['mark-a', 'mark-b'])
         await closeAndWaitOut(srv, x, id)
         assert.strictEqual(await capPCount(id), 0)
+    })
+
+    it('T-HM-24(H-07): 各則確認後即移除其交付紀錄, 同一連線持續收訊時紀錄不累積(QoS 1、2)', async function() {
+        let srv = await newServer('t24')
+        let pub = await newPub()
+        let id = 'h-24'
+        let gate = makeGate()
+        let rec = makeRecorder((arg) => (arg.message === 'mark-hold' ? gate.pm : undefined))
+        let x = await newClient(id, rec.handler)
+        await x.c.subscribe('t/h24', 2)
+        //取得本連線之交付紀錄: 以連線之stream為鍵存入WeakMap之Map
+        let ids = null
+        let proto = WeakMap.prototype
+        let origSet = proto.set
+        proto.set = function(k, v) {
+            if (k === x.mc.stream && v instanceof Map) {
+                ids = v
+            }
+            return origSet.call(this, k, v)
+        }
+        try {
+            await pub('t/h24', 'm-0', 1)
+            await srv.waitAcks(id, 1)
+        }
+        finally {
+            proto.set = origSet
+        }
+        assert.ok(ids instanceof Map, '須取得交付紀錄')
+        for (let i = 1; i <= 6; i++) {
+            await pub('t/h24', `m-${i}`, i % 2 === 0 ? 1 : 2)
+        }
+        await srv.waitAcks(id, 7)
+        assert.strictEqual(ids.size, 0, '確認後不留紀錄')
+        //對照: 尚未確認者留有紀錄, 確認後移除
+        await pub('t/h24', 'mark-hold', 1)
+        await rec.waitMsg('mark-hold')
+        assert.strictEqual(ids.size, 1, '未確認者留有紀錄')
+        gate.resolve()
+        await srv.waitAcks(id, 8)
+        assert.strictEqual(ids.size, 0)
+        assert.deepStrictEqual(rec.calls.map((c) => c.message), ['m-0', 'm-1', 'm-2', 'm-3', 'm-4', 'm-5', 'm-6', 'mark-hold'])
+        await closeAndWaitOut(srv, x, id)
     })
 
     it('T-HM-12(H-09): message監聽器內clear()且有在途之本端發布時, clear()不待處理函數了結即返回', async function() {

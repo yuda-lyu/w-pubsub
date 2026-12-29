@@ -18,7 +18,7 @@
 
 ### R-ARCH-03 `clear()` 之關閉順序:等啟動結束 → broker → server → 資料庫
 
-- 規則:`clear()` 須先 `await pmStart`,再依序 `broker.close`、`server.close`、`db.close()`.aedes(1.x、2.x)之 `broker.close()` 不關閉持久化資料庫,不自行關閉則同行程無法以同 `storage` 重啟(LevelDB 鎖;舊版實測會以未處理 error 事件使行程崩潰).`server` 未在監聽(如 listen 失敗)時 `closeServer` 直接完成.
+- 規則:`clear()` 須先 `await pmStart`,再依序 `broker.close`、`server.close`、`db.close()`.aedes(1.x、2.x)之 `broker.close()` 不關閉持久化資料庫,不自行關閉則同行程無法以同 `storage` 重啟(LevelDB 鎖;舊版實測會以未處理 error 事件使行程崩潰).`server` 未在監聽(如 listen 失敗)時 `closeServer` 直接完成.並行與重複呼叫、任一步失敗、監聽尚未有結果時之處置見 R-BROKER-12.
 - 站點:`src/WPubsubServer.mjs` `clear`、`closeBroker`、`closeServer`、`closeDb`.
 - 測試:`test/api-persistence.test.mjs` R-PERSIST-02;`test/api-restart.test.mjs` R-RECONNECT-01.
 
@@ -31,11 +31,12 @@
 ### R-ARCH-05 以線上輸入為鍵之物件查表須有守門
 
 - 規則:clientId、topic、訊息 `id` 皆由對方決定,若以普通物件(`{}`)為鍵查表,`__proto__`、`constructor` 等會取到原型上之值(GHSA-52qw-whmv-87c5 之同類).須用 `Object.create(null)`、`Map`、`Object.hasOwn`,或查表前有型別/成員守門.
-- 盤點:Grep `kpPm|kpTopic` 於 `src/`;Grep `hasOwnProperty` 於 `src/`(應為 0).
-- 站點全集與判準(2026-12-05;行號 2026-12-12 重核):
-  - `src/WPubsubClientComu.mjs:455` `get(kpPm, id, null)`,`id` 為線上輸入——**刻意不套**:查得值後以 `ispm(pm)`(`:456`)守門,原型上之值非 Promise 即返回,另 `kpPm[id]`(`:585`)與 `delete kpPm[id]`(`:629`)之 `id` 為本地 `genID()`;`:182`(`onConnect` 內)之 `id` 取自 `Object.keys(kpPm)`(本地登記之鍵),皆非線上輸入.
-  - `src/WPubsubClientComu.mjs:381`、`:407` `get(kpTopic, topic, '')`——**刻意不套**:`:343` 已以 `topics.indexOf(topic)` 守門,`kpTopic` 之寫入鍵為本地 funcs.
-  - `src/WPubsubClientComu.mjs:372` `get(message, 'replyTo', '')`(2026-12-11 新增)——線上輸入,只作字串判定(`isstr`、前綴、`chkClientId`),不作鍵查表;`__proto__` 等為 `replyTo` 者因不以收件前綴開頭而記錄 `invalid replyTo`.
+- 盤點:Grep `kpPm|kpTopic` 於 `src/`;Grep `hasOwnProperty` 於 `src/`(須 1:`msgPayload.mjs` 以 `Object.prototype.hasOwnProperty.call` 判自有之 `__msg__`;不得直接呼叫物件自身之同名方法).
+- 以外來之鍵**寫入**一般物件者見 R-COMU-04(`setOwnKey`).
+- 站點全集與判準(2026-12-05;2026-12-29 重核,不記行號):
+  - `src/WPubsubClientComu.mjs` `procOutput` 之 `get(kpPm, id, null)`,`id` 為線上輸入——**刻意不套**:查得值後以 `ispm(pm)` 守門,原型上之值非 Promise 即返回,另 `reqServiceFunc` 之 `kpPm[id]` 與 `delete kpPm[id]` 之 `id` 為本地 `genID()`;`onConnect` 內之 `id` 取自 `Object.keys(kpPm)`(本地登記之鍵),皆非線上輸入.
+  - `src/WPubsubClientComu.mjs` `core` 之 `get(kpTopic, topic, '')`——**刻意不套**:`procInput` 已以 `topics.indexOf(topic)` 守門,`kpTopic` 之寫入鍵為本地 funcs.
+  - `src/WPubsubClientComu.mjs` `procInput` 之 `get(message, 'replyTo', '')`(2026-12-11 新增)——線上輸入,只作字串判定(`isstr`、前綴、`chkClientId`),不作鍵查表;`__proto__` 等為 `replyTo` 者因不以收件前綴開頭而記錄 `invalid replyTo`.
   - 測試:`test/api-proto-key.test.mjs` R-CLIENT-01(以 6 個原型名稱為 id 發布 input/output 訊息,服務端照常回應、未誤判、未污染原型).
 
 ### R-BROKER-05 連續發布之 QoS1/2 訊息不得因持久化寫入較慢而遺失;真正重複者仍須去重(2026-12-02 新增,依賴 aedes 之缺陷以套件內緩解處理;1.2.0、2.1.0 皆有)
@@ -123,9 +124,24 @@
   - 單一訊息內 JSON 之元素數與巢狀深度不限制;大小在上限內者仍會整份解析(`publish` 事件與用戶端之收訊).
   - 每一來源之連線數不限制,由部署端(防火牆、反向代理)限制.
   - 伺服端送出者不受限,用戶端之收訊無對應之上限.
-  - 用戶端不預先檢查大小:超過上限之 QoS 1、2 訊息於每次重連後由 mqtt.js 重送而使連線反覆中斷,該 `publish` 至 `clear()` 才以 `Error('Connection closed')` reject;QoS 0 者遺失而 `publish` 仍 resolve(README 已載).
+  - 用戶端之上限大於伺服器端者(或他方用戶端):超過伺服器端上限之 QoS 1、2 訊息於每次重連後由 mqtt.js 重送而使連線反覆中斷,該 `publish` 至 `clear()` 才以 `'client cleared'` reject;QoS 0 者遺失而 `publish` 仍 resolve(README 已載).兩端設成一致即不發生:本套件之用戶端於送出前以自己之 `opt.maxMessageBytes` 拒絕(R-CLIENT-12,2026-12-29).
 - 盤點:Grep `maxMessageBytes` 於 `src/WPubsubServer.mjs`(讀取與傳入 `createBroker` 各須有);Grep `guardPreAuth\(|releasePreAuth\(` 於該檔(定義外之呼叫各 1:前者緊接 `broker.handle(socket)` 之前,後者於 `acceptConnect` 之放行出口之前);Grep `broker\.handle\(` 於該檔(須 1).升級 aedes 時確認其收訊仍以 `conn.read(` 取資料,且 `maximumPacketSize` 於 MQTT 3.x 仍生效.
 - 測試:`test/api-server-limits.test.mjs` T-MAXMSG-01~05(預設與有效值、無效值拒絕建構、恰等於上限照收而多 1 位元組即中斷且不派發、解出宣告長度時即判定、CONNECT 亦受限)、T-PREAUTH-01~03(未通過驗證者超過固定上限即中斷〔有、無 `tokens`〕、最大之合法 CONNECT 可登入且通過後不受此限、錯誤 token 之回應不變).
+
+### R-BROKER-12 伺服器端 `clear()`:只收尾一次、一步失敗仍做完其後各步、先等監聽有結果(2026-12-29 新增,ps1765)
+
+- 規則:
+  1. 收尾只執行一次:第一次呼叫時建立 `pmClear`,並行與其後之呼叫皆回傳同一個 Promise,結果相同.
+  2. 次序為 `pmStart`(R-ARCH-03) → `pmListen` → `closeBroker` → `closeServer` → `closeDb`.任一步失敗仍執行其後各步,全部做完後以**第一個**錯誤 reject.
+  3. `closeBroker` 失敗者,仍開啟之連線未由 broker 關閉,而 `server.close()` 會等連線結束;故失敗時銷毀 `sSocket` 內全部連線.正常路徑不主動銷毀.
+  4. `pmListen` 於 `listening` 或 `error` 事件了結.有給 `opt.host` 者監聽前須先解析位址,其間 `server.listening` 為假,不等即會略過關閉而其後才開始監聽.
+  5. 呼叫過 `clear()` 之後(`pmClear !== null`)才開始監聽者,不派發 `server-listen`(隨即關閉);`server-error` 照常派發.
+- why:重複呼叫時資料庫重複關閉、並行呼叫時各自走一遍;一步失敗即中止其後各步,埠與資料庫鎖不釋放,同路徑同埠無法再啟動;位址解析未完成時 `clear()` 先完成而其後才監聽.
+- 測試替身:攔下 `net.Server.prototype.listen` 而不實際監聽者,須自行派發 `listening` 或 `error`,否則 `clear()` 一直等待(`test/api-opt.test.mjs` 之 `spyListen`).
+- 盤點:Grep `await pmListen` 於 `src/WPubsubServer.mjs`(須 1);Grep `pmClear = closeAll\(\)`(須 1);Grep `sSocket\.(add|delete)\(`(各 1);Grep `for \(let close of \[closeBroker, closeServer, closeDb\]\)`(須 1).
+- 站點:`src/WPubsubServer.mjs`(`pmClear`、`sSocket`、`pmListen`、`onListen`、`closeBroker`、`closeServer`、`closeDb`、`closeAll`、`clear`).
+- 範圍外(既有行為,只記錄):正常路徑下,已連上而尚未完成 CONNECT 之連線不由 `broker.close` 關閉,`clear()` 等到該連線結束(aedes 之 `connectTimeout`,預設 30 秒)才完成.
+- 測試:`test/api-server-clear.test.mjs` T-SCL-01(並行與重複)、02(broker 失敗:埠、資料庫、連線)、03(數步失敗以第一個錯誤;同步拋錯)、04(只有資料庫失敗)、05、06(位址解析未完成:成功、失敗)、07(埠被占用)、08(未 `clear()` 者照常派發)、09(`sSocket` 於連線結束後移除該筆,不累積);`test/api-clear-waiters.test.mjs` T-CW-15(子行程自然結束).
 
 ### R-AUTH-02 未設驗證時,啟動須提示一次(2026-12-24 新增)
 

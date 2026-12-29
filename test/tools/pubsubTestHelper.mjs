@@ -7,6 +7,7 @@ import { Aedes } from 'aedes'
 import aedesPersistenceLevel from 'aedes-persistence-level'
 import WPubsubServer from '../../src/WPubsubServer.mjs'
 import WPubsubClient from '../../src/WPubsubClient.mjs'
+import clientInner from '../../src/clientInner.mjs'
 
 
 //整合測試共用輔助: 本機起broker與client, 不連外; 以事件同步(不以固定延時偵測), 僅以逾時防止懸置
@@ -312,6 +313,12 @@ function capturePersistence() {
 }
 
 
+//countWaiters, 用戶端目前「等待上線中之呼叫數」(白箱: src/clientInner.mjs之waiters)
+function countWaiters(wpc) {
+    return clientInner.get(wpc).waiters.size
+}
+
+
 //getTmpDir, 測試中之臨時資料一律放test/_tmp/<案名>/
 function getTmpDir(name) {
     return path.resolve(dirTools, '..', '_tmp', name)
@@ -480,6 +487,7 @@ export {
     expectReject,
     captureLog,
     spyMqttConnect,
+    countWaiters,
     getTmpDir,
     cleanDir,
     injectPersistenceDelay,

@@ -5,6 +5,7 @@ import { spawn } from 'child_process'
 import { fileURLToPath } from 'url'
 import {
     guardPm,
+    countWaiters,
     getTmpDir,
     cleanDir,
     waitEvent,
@@ -15,7 +16,7 @@ import {
 
 
 //整合測試(本機起broker與client, 不連外): clear()與等待上線者(subscribe、unsubscribe、publish於離線期間之等待), 對應規則帳本R-CLIENT-02、R-CLIENT-10
-//案號T-CW-01~14
+//案號T-CW-01~15
 //
 //背景: 等待上線者掛一個約201秒之逾時計時器; clear()不了結等待者, 計時器亦不清, 行程於clear()後多活約201秒(逾時才reject)
 //規格: clear()當下仍在等待者與clear()之後才呼叫者, 皆立即reject固定字串'exceeded attemptNum'(值同逾時), 移除等待監聽與逾時計時器; clear()後行程自然結束
@@ -29,7 +30,6 @@ describe('api-clear-waiters', function() {
     let url = 'mqtt://127.0.0.1'
     let token = 'token-for-clear-waiters'
     let dir = getTmpDir('api-clear-waiters')
-    let keyOnline = '__online__'
     let fileChild = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'tools', 'childClearExit.mjs')
 
     let unhandled = []
@@ -158,7 +158,7 @@ describe('api-clear-waiters', function() {
         try {
             c = startClient({ url, port: portDead, token, clientId: 'cw-01', timeReconnect: 100 })
             let os = ops.map((op) => pending(op.run(c.wpc, `cw/01/${op.name}`)))
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), ops.length, '三個等待者各掛一個內部監聽')
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), ops.length, '三個等待者各登記一個')
             assert.strict.deepStrictEqual(spy.caps.length, ops.length, '每個等待者各有一個等待上限之計時器')
             assert.strict.ok(os.every((o) => o.settled === null))
 
@@ -168,7 +168,7 @@ describe('api-clear-waiters', function() {
             os.forEach((o, i) => {
                 assert.strict.deepStrictEqual(o.settled, { ok: false, err: 'exceeded attemptNum' }, ops[i].name)
             })
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), 0, '內部等待監聽須歸零')
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), 0, '等待上線之登記須歸零')
             assert.strict.ok(spy.caps.every((h) => spy.cleared.has(h)), '等待上限之計時器須皆已清除(否則行程被拖住最久201秒)')
         }
         finally {
@@ -192,7 +192,7 @@ describe('api-clear-waiters', function() {
             os.forEach((o, i) => {
                 assert.strict.deepStrictEqual(o.settled, { ok: false, err: 'exceeded attemptNum' }, ops[i].name)
             })
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), 0)
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), 0)
             assert.strict.deepStrictEqual(spy.caps.length, 0, 'clear()後不得再建立等待上限之計時器')
         }
         finally {
@@ -213,13 +213,13 @@ describe('api-clear-waiters', function() {
 
             spy = spyLongTimers()
             let o = pending(c.wpc.publish('cw/03/t', 'm', 1))
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), 1)
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), 1)
             assert.strict.deepStrictEqual(spy.caps.length, 1)
 
             await c.wpc.clear()
             await guardPm(o.done, 2000, 'clear()後等待者了結')
             assert.strict.deepStrictEqual(o.settled, { ok: false, err: 'exceeded attemptNum' })
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), 0)
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), 0)
             assert.strict.ok(spy.caps.every((h) => spy.cleared.has(h)))
         }
         finally {
@@ -248,7 +248,7 @@ describe('api-clear-waiters', function() {
             await guardPm(o.done, 20000, '上線後等待者完成')
             assert.strict.deepStrictEqual(o.settled.ok, true)
             assert.strict.deepStrictEqual(o.settled.res, [{ topic: 'cw/04/t', qos: 1 }])
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), 0)
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), 0)
             //被喚醒時其計時器已清除一次(已了結之等待者須自中止清單移除, 否則clear()會再動它)
             assert.strict.deepStrictEqual(spy.counts.get(spy.caps[0]), 1)
 
@@ -312,6 +312,12 @@ describe('api-clear-waiters', function() {
         assert.strict.ok(r.obs.clearMs < 3000, `clear()應即返回, 實際${r.obs.clearMs}ms`)
     })
 
+    it('T-CW-15: 監聽前之位址解析未完成時clear()之伺服端: 完成後連不上該埠、不派發server-listen, 行程自然結束', async function() {
+        let r = await runChild('server-slow-lookup')
+        assertExit(r)
+        assert.strict.deepStrictEqual(r.obs.extra, { connected: false, events: [] })
+    })
+
     //首次訂閱前發布之訊息不會送達(設計事實, README〈何時用 / 不適用〉): broker只為已有訂閱之session保存訊息, 無訂閱即無處可存
     for (let qos of [1, 2]) {
         it(`T-CW-10(qos ${qos}): 首次訂閱某主題之前發布至該主題之訊息不會送達, 訂閱之後離線期間之訊息則於重連後補收`, async function() {
@@ -352,8 +358,8 @@ describe('api-clear-waiters', function() {
         })
     }
 
-    //以下兩案為行為保持(修改前後相同): clear()與連線關閉(online轉為false)之間不屬「等待上線」, 呼叫續行而由mqtt.js以Error('client disconnecting')立即reject(README、JSDoc已載)
-    it('T-CW-11: 已連線時clear()之後(連線尚未關閉)才呼叫三種操作, 不懸置: 由mqtt.js以Error(client disconnecting)立即reject, 不掛等待上線之計時器(行為保持)', async function() {
+    //以下兩案: clear()與連線關閉(online轉為false)之間不屬「等待上線」, 以固定字串'client cleared'立即reject(README、JSDoc已載), 不帶出mqtt.js之Error
+    it('T-CW-11: 已連線時clear()之後(連線尚未關閉)才呼叫三種操作, 不懸置: 立即reject固定字串client cleared, 不掛等待上線之計時器', async function() {
         let srv = await startServer({ port, host, storage: `${dir}/t11`, tokens: [token] })
         let c = null
         let spy = null
@@ -364,8 +370,7 @@ describe('api-clear-waiters', function() {
             let os = ops.map((op) => pending(op.run(c.wpc, `cw/11/${op.name}`)))
             await guardPm(Promise.all(os.map((o) => o.done)), 2000, '三個呼叫於clear()後即了結')
             for (let o of os) {
-                assert.strict.deepStrictEqual(o.settled.ok, false)
-                assert.strict.ok(o.settled.err instanceof Error && /disconnecting/.test(o.settled.err.message), `reject值應為mqtt.js之Error(client disconnecting), 實際${String(o.settled.err)}`)
+                assert.strict.deepStrictEqual(o.settled, { ok: false, err: 'client cleared' })
             }
             assert.strict.deepStrictEqual(spy.caps.length, 0, '連線仍為上線狀態, 不經等待上線, 不掛逾時計時器')
             await pmClear
@@ -403,7 +408,7 @@ describe('api-clear-waiters', function() {
                 assert.strict.deepStrictEqual(o.settled, { ok: false, err: 'exceeded attemptNum' })
             }
             assert.strict.deepStrictEqual(spy.caps.every((h) => spy.cleared.has(h)), true, '等待上線之逾時計時器皆已清除')
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), 0)
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), 0)
             assert.strict.ok(pmClear !== null)
             await guardPm(pmClear, 3000, 'clear()返回')
 
@@ -420,7 +425,7 @@ describe('api-clear-waiters', function() {
         }
     })
 
-    it('T-CW-13: 離線之等待者於connect監聽器內同步clear(): 已被上線喚醒者由mqtt.js以Error(client disconnecting)立即reject, 不懸置, 逾時計時器皆已清除(行為保持)', async function() {
+    it('T-CW-13: 離線之等待者於connect監聽器內同步clear(): 已被上線喚醒者不送出, 立即reject固定字串client cleared, 不懸置, 逾時計時器皆已清除', async function() {
         let portLate = await getFreePort()
         let spy = spyLongTimers()
         let c = null
@@ -439,11 +444,10 @@ describe('api-clear-waiters', function() {
             srv = await startServer({ port: portLate, host, storage: `${dir}/t13`, tokens: [token] })
             await guardPm(Promise.all(os.map((o) => o.done)), 20000, '上線後三個等待者了結')
             for (let o of os) {
-                assert.strict.deepStrictEqual(o.settled.ok, false)
-                assert.strict.ok(o.settled.err instanceof Error && /disconnecting/.test(o.settled.err.message), `reject值應為mqtt.js之Error(client disconnecting), 實際${String(o.settled.err)}`)
+                assert.strict.deepStrictEqual(o.settled, { ok: false, err: 'client cleared' })
             }
             assert.strict.deepStrictEqual(spy.caps.every((h) => spy.cleared.has(h)), true, '等待上線之逾時計時器皆已清除')
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), 0)
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), 0)
             assert.strict.ok(pmClear !== null, 'connect監聽器已呼叫clear()')
             await pmClear
         }

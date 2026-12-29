@@ -131,7 +131,7 @@ describe('api-clear', function() {
     })
 
     for (let qos of [1, 2]) {
-        it(`T-CL-01(qos ${qos}): 斷線後有在途發布時clear()仍完成, 該publish以Connection closed拒絕`, async function() {
+        it(`T-CL-01(qos ${qos}): 斷線後有在途發布時clear()仍完成, 該publish以client cleared拒絕`, async function() {
             await newServer(`t01-${qos}`)
             let c = await newClient(`cl-01-${qos}`, { timeReconnect: 60000 })
             let pm = settle(c.wpc.publish('t/cl/01', 'x', qos))
@@ -144,8 +144,8 @@ describe('api-clear', function() {
             //spec: 斷線後有在途發布時clear()仍完成
             await guardPm(c.wpc.clear(), 5000, 'clear()')
             let r = await guardPm(pm, 5000, 'publish()')
-            //spec: 放棄之在途發布以Error('Connection closed')拒絕, 不永久懸置
-            assert.strictEqual(r.err && r.err.message, 'Connection closed')
+            //spec: 因clear()而放棄之在途發布以固定字串'client cleared'拒絕, 不永久懸置
+            assert.strictEqual(r.err, 'client cleared')
         })
     }
 
@@ -163,7 +163,7 @@ describe('api-clear', function() {
         let rc = await guardPm(pmClear, 5000, 'clear()')
         assert.strictEqual(rc.err, undefined)
         let r = await guardPm(pm, 5000, 'publish()')
-        assert.strictEqual(r.err && r.err.message, 'Connection closed')
+        assert.strictEqual(r.err, 'client cleared')
     })
 
     it('T-CL-03: 已連線且未斷線者, clear()仍先等在途發布完成', async function() {
@@ -342,7 +342,7 @@ describe('api-clear', function() {
 
         await guardPm(c.wpc.clear(), 5000, 'clear()')
         let r = await guardPm(pm, 5000, 'publish()')
-        assert.strictEqual(r.err && r.err.message, 'Connection closed')
+        assert.strictEqual(r.err, 'client cleared')
     })
 
     it('T-CL-09: clear()等候訂閱確認期間斷線, 仍完成', async function() {
@@ -413,7 +413,7 @@ describe('api-clear', function() {
         await guardPm(c.wpc.clear(), 5000, 'clear()')
 
         let r = await guardPm(pm, 5000, 'publish()')
-        assert.strictEqual(r.err && r.err.message, 'Connection closed')
+        assert.strictEqual(r.err, 'client cleared')
         assert.strictEqual(list.size, 0, '放棄之發布應移出')
     })
 

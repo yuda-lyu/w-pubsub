@@ -3,6 +3,7 @@ import net from 'net'
 import util from 'util'
 import vm from 'vm'
 import mqtt from 'mqtt'
+import getOptReader from 'wsemi/src/getOptReader.mjs'
 import { mock } from 'node:test'
 import WPubsubClientComu from '../src/WPubsubClientComu.mjs'
 import {
@@ -895,7 +896,7 @@ describe('api-comu-rpc', function() {
             let h = {}
             Error.captureStackTrace(h, fnSpy) //fnSpy為替身本身: 堆疊首個at列即其呼叫端
             let caller = h.stack.split('\n').find((s) => s.trim().startsWith('at ')) || ''
-            return caller.includes('/src/WPubsubClientComu.mjs')
+            return caller.includes('/src/toWire.mjs')
         }
         //轉換: errToObj以Object.keys列舉被轉換之Error; 紀錄為該Error之message首詞(逐一對應各Error)
         let recordConversion = (_, [o]) => {
@@ -1398,6 +1399,7 @@ describe('api-comu-rpc', function() {
     })
 
     it('R-COMU-06l: 建構之opt.timeout無效改用300000、0不逾時、數字字串採用; debug時警告為固定詞彙且不帶值', async function() {
+        getOptReader.resetWarned() //同一警告於同一行程只輸出一次, 不受先執行之其他測試影響
         let svc = await startService('svc-06l', ['f'], ({ pm }) => pm.resolve('ok-06l'))
         let warns = []
         let funLog = (msg) => warns.push(msg)

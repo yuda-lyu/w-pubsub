@@ -57,12 +57,13 @@ describe('api-opt', function() {
         })
     }
 
-    //spyListen, 攔截net.Server之listen只記錄port而不實際監聽(不占用任何port), 回傳{ ports, restore }
+    //spyListen, 攔截net.Server之listen只記錄port而不實際監聽(不占用任何port), 回傳{ ports, restore }; 真實之listen必以listening或error告知結果, clear()會等它, 故替身亦於下一輪派發listening
     let spyListen = () => {
         let ports = []
         let orig = net.Server.prototype.listen
         net.Server.prototype.listen = function(p) {
             ports.push(p)
+            setImmediate(() => this.emit('listening'))
             return this
         }
         return {
@@ -901,16 +902,18 @@ describe('api-opt', function() {
             ['token為null(視同未給, 不拒絕)', { url: 'mqtt://127.0.0.1', port: 12345, token: null }, { port: 12345, host: '127.0.0.1' }],
         ]
         for (let [label, opt, expect] of cases) {
-            let spy = spyConnect(deadPort)
-            let wpc = null
-            try {
-                wpc = new WPubsubClient(opt)
-                await Promise.race([wpc.clear(), sleepGuard(3000)])
+            for (let [name, make] of [['WPubsubClient', () => new WPubsubClient(opt)], ['WPubsubClientComu', () => new WPubsubClientComu('svc-opt', [], opt)]]) {
+                let spy = spyConnect(deadPort)
+                let wpc = null
+                try {
+                    wpc = make()
+                    await Promise.race([wpc.clear(), sleepGuard(3000)])
+                }
+                finally {
+                    spy.restore()
+                }
+                assert.strict.deepStrictEqual(spy.calls[0], expect, `${name} opt=${label}`)
             }
-            finally {
-                spy.restore()
-            }
-            assert.strict.deepStrictEqual(spy.calls[0], expect, `opt=${label}`)
         }
     })
 

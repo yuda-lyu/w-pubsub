@@ -142,11 +142,15 @@
     <dt class="tag-description">Description:</dt>
     <dd class="tag-description"><ul class="dummy"><li><p>建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能</p>
 <p><code>subscribe</code>、<code>unsubscribe</code>、<code>publish</code> 於尚未上線（含斷線重連期間）呼叫時會等待上線：已上線則立即執行，否則於 <code>connect</code> 事件發生當下繼續（事件驅動，無輪詢延遲）；
-最久等待 201 秒，仍未上線則 reject 固定字串 <code>'exceeded attemptNum'</code>；<code>clear()</code> 後不再上線，故 <code>clear()</code> 當下仍在等待者，與 <code>clear()</code> 之後才呼叫而當時尚未上線者，皆立即 reject 同一字串（不再等到逾時，亦不使行程多活）；<code>clear()</code> 之後才呼叫而連線尚未關閉（仍為上線狀態）者，不經等待，由 mqtt.js 以 <code>Error('client disconnecting')</code> 立即 reject（行為同前）。</p>
+最久等待 201 秒，仍未上線則 reject 固定字串 <code>'exceeded attemptNum'</code>；<code>clear()</code> 後不再上線，故 <code>clear()</code> 當下仍在等待者，與 <code>clear()</code> 之後才呼叫而當時尚未上線者，皆立即 reject 同一字串（不再等到逾時，亦不使行程多活）；<code>clear()</code> 之後才呼叫而連線尚未關閉（仍為上線狀態）者，立即 reject 固定字串 <code>'client cleared'</code>。<code>clear()</code> 之後之呼叫一律先判定此點，不論引數是否有效。</p>
 <p><code>publish</code> 之 topic 須為非空字串、不含萬用字元 <code>+</code> 或 <code>#</code>、UTF-8 長度不超過 65535 位元組，無效即於等待上線前 reject 固定字串
 <code>'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'</code>（mqtt.js 不檢查發布 topic，broker 拒收後會無限重送並使 <code>clear()</code> 永不返回）。
 <code>publish</code> 之第 3 引數 <code>qos</code> 須為 0、1 或 2（未給或 <code>undefined</code> 為 2；與 <code>subscribe</code> 之 <code>qos</code> 同一判定），其餘於等待上線前 reject 固定字串 <code>'invalid qos: must be one of 0, 1, 2'</code>，不送出、連線不中斷，訊息不含引數之值
-（mqtt.js 對 3、-1、1.5、<code>true</code>、<code>{}</code>、函數、字串 <code>'x'</code> 與 <code>'3'</code> 等以原生 TypeError reject；對 <code>null</code>、<code>''</code>、<code>NaN</code>、<code>false</code>、<code>0n</code> 以 QoS 0 送出，對 <code>'1'</code>、<code>'2'</code>、<code>[1]</code>、<code>[2]</code>、<code>new Number(1)</code>、<code>1n</code> 等以該 QoS 送出，皆靜默 resolve；<code>'0'</code>、<code>[0]</code>、<code>new Number(0)</code> 亦 resolve，但封包畸形而未送達，其後同一連線之下一封包會被 broker 誤讀而斷線）；檢查依序為 topic、<code>qos</code>，其後才處理 msg。</p>
+（mqtt.js 對 3、-1、1.5、<code>true</code>、<code>{}</code>、函數、字串 <code>'x'</code> 與 <code>'3'</code> 等以原生 TypeError reject；對 <code>null</code>、<code>''</code>、<code>NaN</code>、<code>false</code>、<code>0n</code> 以 QoS 0 送出，對 <code>'1'</code>、<code>'2'</code>、<code>[1]</code>、<code>[2]</code>、<code>new Number(1)</code>、<code>1n</code> 等以該 QoS 送出，皆靜默 resolve；<code>'0'</code>、<code>[0]</code>、<code>new Number(0)</code> 亦 resolve，但封包畸形而未送達，其後同一連線之下一封包會被 broker 誤讀而斷線）；檢查依序為 topic、<code>qos</code>，其後才處理 msg。
+<code>publish</code> 之 msg 於呼叫當下即序列化為 JSON（先於等待上線）：其後改寫 msg 不影響送出之內容；不可序列化者（循環參考、BigInt 等）立即 reject 其原生錯誤。
+封包之線上大小（含固定標頭；主題與內容以 UTF-8 計）超過 <code>opt.maxMessageBytes</code> 者，不送出、連線不中斷，立即 reject 固定字串 <code>'invalid msg: must make a packet of at most opt.maxMessageBytes bytes'</code>。</p>
+<p>寫入 MQTT 字串欄位者（<code>publish</code>、<code>subscribe</code>、<code>unsubscribe</code> 之主題，<code>opt.token</code>，<code>opt.clientId</code>）須為格式正確之字串，即不含未配對之代理碼元（同 <code>String.prototype.isWellFormed</code>；含之者於傳輸時會被改寫，對方收到之值不同）：
+主題不合者於等待上線前 reject 固定字串 <code>'invalid topic: must be a well-formed string'</code>（陣列帶索引：<code>'invalid topic[1]: ...'</code>），次於上述之型別與超長檢查；<code>opt.token</code>、<code>opt.clientId</code> 不合者拒絕建構。msg 之內容不受此限（以 JSON 跳脫傳送，往返不變）。</p>
 <p><code>subscribe</code>、<code>unsubscribe</code> 之 topic（字串、字串陣列；<code>subscribe</code> 另可為 <code>{ 主題: { qos } }</code> 物件）任一主題之 UTF-8 長度超過 65535 位元組時，整批不送出，於等待上線前 reject 固定字串
 <code>'invalid topic: must be a string of at most 65535 bytes'</code>（陣列帶索引：<code>'invalid topic[1]: ...'</code>），不含主題本身。主題清單（陣列之項、物件之鍵）與各主題之選項（物件之值）取呼叫當下之副本，其後增刪或改寫不影響送出之內容。</p>
 <p><code>subscribe</code> 之 topic 只收非空字串、非空字串之陣列，或 <code>{ 主題: { qos } }</code> 之一般物件（鍵為非空字串，值為一般物件且其 <code>qos</code> 為 0、1 或 2；其餘選項鍵不檢查，mqtt.js 之旗標鍵 <code>resubscribe</code> 不是主題）；
@@ -161,6 +165,9 @@ topic 非字串、陣列與一般物件者（數字、布林、bigint、symbol�
 <code>'invalid topic: must be a string or an array of strings'</code>；空字串 reject <code>'invalid topic: must be a non-empty string'</code>；
 陣列之項非非空字串（含空洞）reject <code>'invalid topic[1]: must be a non-empty string'</code>（帶索引）；皆於等待上線前 reject、不送出、連線不中斷，訊息不含引數之值。
 檢查先於上述之超長檢查；空陣列維持由 mqtt.js 以 Error reject（不送出、連線不中斷）。</p>
+<p>收到之訊息以 <code>message</code> 事件交出 <code>{ topic, message }</code>，<code>message</code> 為發布之值。非本套件格式之訊息（他種 MQTT 用戶端所發布，如非 JSON 之文字、二進位資料）<code>message</code> 為 <code>''</code>，另帶 <code>raw</code>：訊息內容位元組之副本（<code>Uint8Array</code>，要文字者以 <code>new TextDecoder().decode(raw)</code> 取得）；
+本套件格式者不帶 <code>raw</code>。內容恰為 <code>{}</code> 者與發布 <code>undefined</code> 所得者相同，視為本套件格式（<code>message</code> 為 <code>''</code>，不帶 <code>raw</code>）。</p>
+<p>本套件之運作（等待上線、處理函數、服務調用、<code>clear()</code>）不依賴此事件物件上之監聽器：使用端移除監聽器（含 <code>removeAllListeners()</code>）或自行派發同名事件，只影響使用端自己之監聽器。</p>
 <p>事件監聽器（<code>connect</code>、<code>reconnect</code>、<code>message</code>、<code>error</code>、<code>offline</code>、<code>close</code>、<code>end</code>）彼此隔離：一個監聽器同步拋錯或其回傳之 Promise 被 reject（如 async 監聽器），其餘監聽器照呼叫，
 收訊、重連與 <code>clear()</code> 照常。除 <code>error</code> 外之事件，拋出值原樣以 <code>error</code> 事件交給 <code>error</code> 監聽者；沒有 <code>error</code> 監聽者，或拋錯者即 <code>error</code> 監聽器時，只以 <code>console.error</code> 輸出安全摘要 <code>{ errType, errCode }</code>（不含訊息）。</p>
 <p>opt須為一般物件(原型為Object.prototype或null), 只讀其自有屬性; 一般之鍵給了而無效即改用預設(opt.debug為true時另輸出警告, 不含傳入之值).
@@ -168,7 +175,7 @@ topic 非字串、陣列與一般物件者（數字、布林、bigint、symbol�
 <p>Session: 指定 <code>opt.clientId</code> 者以持久 session 連線（clean 為 false：斷線期間之 QoS 1/2 訊息於同 clientId 重連後補收，結束後 broker 保留其訂閱）；
 未指定者自動產生 clientId 並以 clean session 連線（重連時不續用舊 session：斷線期間發布之訊息不補收，結束後 broker 不保留其訂閱與排隊）。</p>
 <p>處理函數（<code>opt.handleMessage</code>，須搭配 <code>opt.clientId</code>）：給了即改為「處理函數了結且成功後才向 broker 確認」（QoS 1 之 PUBACK、QoS 2 之 PUBCOMP；QoS 0 無確認），未給者收到即確認。
-每收到一則訊息以 <code>{ topic, message }</code>（與同一則 <code>message</code> 事件之值相同；<code>message</code> 事件先派發）呼叫一次；同步回傳非 thenable 或 thenable 兌現為成功。
+每收到一則訊息以 <code>{ topic, message }</code>（與同一則 <code>message</code> 事件之值相同，非本套件格式者亦帶 <code>raw</code>；<code>message</code> 事件先派發）呼叫一次；同步回傳非 thenable 或 thenable 兌現為成功。
 同一連線上依序處理：處理函數未了結前，其後收到之任何封包（含本端發布、訂閱之確認）皆不處理，故勿在其中等待同一用戶端之 <code>publish</code>（QoS 1/2）、<code>subscribe</code>、<code>unsubscribe</code>。
 同步拋錯或 thenable 被拒絕為失敗：拋出值原樣交給 <code>error</code> 監聽者（無則經診斷出口）；QoS 1/2 不確認，待同一連線上其後已送達之訊息處理完才斷線（連續 200 毫秒沒有下一次呼叫；持續收訊時，於失敗後滿 <code>max(1000, 5 × timeReconnect)</code> 毫秒時正在執行之呼叫了結時）、依 <code>timeReconnect</code> 重連，broker 重送本則（QoS 0 只通報）。
 處理中連線已結束者（斷線、broker 重啟、keepalive 逾時），重連後本則再次呼叫處理函數（前一次呼叫可能尚未了結），故處理函數須冪等；前一次呼叫其後成功者，僅於同一則正在新連線上再次處理時確認之，其餘不送確認而由重送之呼叫確認。
@@ -176,13 +183,13 @@ topic 非字串、陣列與一般物件者（數字、布林、bigint、symbol�
 <code>clear()</code> 不等待處理中之處理函數；本則不確認（下次以同 <code>clientId</code> 連線時重送），其後收到之訊息不派發、不呼叫處理函數。
 QoS 2 之限制：PUBREC 於收到時即送出，訊息只存在本行程記憶體，行程結束（含 <code>clear()</code> 後建立新用戶端）即遺失；需跨行程不遺失者，訂閱時指定 <code>qos</code> 1。</p>
 <p><code>clear()</code> 結束用戶端並停止重連（於 <code>offline</code>、<code>reconnect</code> 監聽器內呼叫亦然）：已連線者先送完在途之 QoS 1/2 發布才結束；未連線（斷線中、連線建立中）或等候期間斷線者直接結束，
-尚未了結之 <code>publish</code> 以 <code>Error('Connection closed')</code> reject。</p></li></ul></dd>
+尚未了結之 <code>publish</code> 以固定字串 <code>'client cleared'</code> reject。</p></li></ul></dd>
     
 
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="WPubsubClient.mjs.html">WPubsubClient.mjs</a>, <a href="WPubsubClient.mjs.html#line305">line 305</a>
+        <a href="WPubsubClient.mjs.html">WPubsubClient.mjs</a>, <a href="WPubsubClient.mjs.html#line335">line 335</a>
     </li></ul></dd>
     
 
@@ -442,7 +449,7 @@ QoS 2 之限制：PUBREC 於收到時即送出，訊息只存在本行程記憶�
                 </td>
             
 
-            <td class="description last"><p>連線時用來驗證的 Token, 字串(空字串代表不帶憑證), UTF-8 至多 65535 位元組(MQTT 字串欄位長度上限), 給了而非字串或超長即拒絕建構(訊息固定, 不含 token)</p></td>
+            <td class="description last"><p>連線時用來驗證的 Token, 字串(空字串代表不帶憑證), UTF-8 至多 65535 位元組(MQTT 字串欄位長度上限), 給了而非字串、超長或格式不正確即拒絕建構(訊息固定, 不含 token)</p></td>
         </tr>
 
     
@@ -480,7 +487,7 @@ QoS 2 之限制：PUBREC 於收到時即送出，訊息只存在本行程記憶�
                 </td>
             
 
-            <td class="description last"><p>指定 Client ID(非空字串, 不得含 +、# 或 /, UTF-8 至多 65523 位元組), 給了而無效即拒絕建構; 未給(undefined、null)則自動產生(cl- 開頭)並以 clean session 連線</p></td>
+            <td class="description last"><p>指定 Client ID(非空字串, 不得含 +、# 或 /, UTF-8 至多 65523 位元組, 格式須正確), 給了而無效即拒絕建構; 未給(undefined、null)則自動產生(cl- 開頭)並以 clean session 連線</p></td>
         </tr>
 
     
@@ -524,6 +531,49 @@ QoS 2 之限制：PUBREC 於收到時即送出，訊息只存在本行程記憶�
             
 
             <td class="description last"><p>斷線後重新連線的間隔時間（毫秒）, 整數1~2147483647, 無效者改用預設 2000</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>maxMessageBytes</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">Number</span>
+|
+
+<span class="param-type">String</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                    <code>104857600</code>
+                
+                </td>
+            
+
+            <td class="description last"><p>單一發布之封包大小上限(線上大小, 含固定標頭), 整數1~2147483647, 給了而無效即拒絕建構; 超過者該次發布 reject 固定字串; 與伺服器端之同名選項取相同之值(大於伺服器端者, 超過其上限之發布仍會使伺服器端中斷連線)</p></td>
         </tr>
 
     
@@ -673,7 +723,7 @@ QoS 2 之限制：PUBREC 於收到時即送出，訊息只存在本行程記憶�
 <dl>
     <dt>
         <div class="param-desc usertext">
-        <p>opt本身非一般物件、opt.url、opt.port、opt.token或opt.clientId給了而無效</p>
+        <p>opt本身非一般物件、opt.url、opt.port、opt.token、opt.clientId或opt.maxMessageBytes給了而無效</p>
         </div>
     </dt>
     <dd></dd>
@@ -799,10 +849,11 @@ QoS 2 之限制：PUBREC 於收到時即送出，訊息只存在本行程記憶�
     <dt class="tag-description">Description:</dt>
     <dd class="tag-description"><ul class="dummy"><li><p>建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能</p>
 <p>以 <code>reqServiceFunc</code> 調用服務時，輸入、成功值與拒絕值皆以 JSON 傳輸：
-任何深度之 Error 轉為一般物件 <code>{ name, message, code?, cause?, errors?, ... }</code>（自有可列舉屬性，不含 <code>stack</code>；Error 自定義之 <code>toJSON</code> 不採用；呼叫端不會重建 Error 實例）；
+任何深度之 Error 轉為一般物件 <code>{ name, message, code?, cause?, errors?, ... }</code>（自有可列舉屬性，不含 <code>stack</code>；Error 自定義之 <code>toJSON</code> 不採用亦不呼叫；呼叫端不會重建 Error 實例）；
 所稱 Error 指真正之錯誤實例（含跨 realm 與 <code>DOMException</code>），只具字串 <code>name</code>、<code>message</code> 之一般物件或類別實例依 JSON 語意傳輸；
 拒絕值整份與任何深度之 Error（含輸入與成功值內者）之憑證（網址帳密、密碼類鍵、broker token）遮成 <code>***</code>（<code>DOMException</code> 之訊息亦同，其 <code>name</code>、<code>message</code>、<code>code</code> 照傳），其餘一般資料不遮；
-例外（<code>maskDiagErr</code> 之限制）：<code>code</code>、<code>cause</code>、<code>errors</code> 只在類別原型之存取器上，而 <code>name</code>、<code>message</code> 與自有屬性皆無可遮之內容時，該三者之值不受檢查（<code>cause</code>、<code>errors</code> 內之 Error 仍會遮），原樣傳送。</p>
+例外（<code>maskDiagErr</code> 之限制）：<code>code</code>、<code>cause</code>、<code>errors</code> 只在類別原型之存取器上，而 <code>name</code>、<code>message</code> 與自有屬性皆無可遮之內容時，該三者之值不受檢查（<code>cause</code>、<code>errors</code> 內之 Error 仍會遮），原樣傳送；拒絕值為自帶 <code>toJSON</code> 之一般物件而其回傳值內含 Error 者，檢查憑證時仍會呼叫該 Error 之 <code>toJSON</code>（結果不送出）。
+broker token 以字串比對遮罩：長度未達 4 個字元（UTF-16 碼元）者不會被遮（過短之字串會命中一般文字），請使用足夠長之 token。</p>
 <p><code>procFun</code> 監聽器同步拋錯時，其後之 <code>procFun</code> 監聽器不再呼叫，呼叫端收到以該拋出值為拒絕值之回覆；async 監聽器之拒絕亦同（惟其後之監聽器照呼叫）。拋錯或拒絕前 pm 已回覆者，以先前之回覆為準。
 拋出值另於本端以 <code>error</code> 事件交出（無 <code>error</code> 監聽者則以 <code>console.error</code> 輸出安全摘要）。監聽器勿回傳 <code>pm</code> 本身或其他共用之 Promise，否則其業務上之拒絕會被當成監聽器出錯而通報。</p>
 <p>提供服務者之等待有終點：收到請求而沒有任何 <code>procFun</code> 監聽器者，立即回覆拒絕值 <code>'no procFun listener'</code>；有監聽器而逾本端之 <code>opt.timeout</code>（預設 300000 毫秒，<code>0</code> 不設上限）仍未以 <code>pm</code> 回覆者，回覆拒絕值 <code>'procFun timeout'</code> 並不再等待，
@@ -815,15 +866,17 @@ QoS 2 之限制：PUBREC 於收到時即送出，訊息只存在本行程記憶�
 信任邊界：上述隔離只對照本套件介面使用之用戶端；持 token 者仍可明確訂閱讀取任何 topic（含他人之收件 topic），需防持 token 者時須另行授權。</p>
 <p><code>reqServiceFunc(serviceName, func, input, optReq = {})</code> 回傳 Promise，reject 值為服務端之拒絕值，或下列固定字串：
 <code>'invalid serviceName: must be a non-empty string without + or #'</code>、<code>'invalid serviceName: must be a string not starting with wpubsub/'</code>、<code>'invalid func: must be a non-empty string without + or #'</code>、
-<code>'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'</code>（以上先於任何訂閱與發布）、
-<code>'invalid input: must be serializable to JSON'</code>、<code>'invalid result: must be serializable to JSON'</code>、<code>'invalid reason: must be serializable to JSON'</code>、
+<code>'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'</code>、<code>'invalid topic: must be a well-formed string'</code>、<code>'invalid input: must be serializable to JSON'</code>、
+<code>'invalid input: must make a packet of at most opt.maxMessageBytes bytes'</code>（請求之封包逾本端之 <code>opt.maxMessageBytes</code>；以上皆先於任何訂閱與發布）、
+<code>'invalid result: must be serializable to JSON'</code>、<code>'invalid reason: must be serializable to JSON'</code>、
+<code>'invalid result: must make a packet of at most opt.maxMessageBytes bytes'</code>、<code>'invalid reason: must make a packet of at most opt.maxMessageBytes bytes'</code>（以上由提供者回覆；末二者為回應之封包逾提供者之 <code>opt.maxMessageBytes</code>）、
 <code>'no procFun listener'</code>、<code>'procFun timeout'</code>（以上兩者由提供者回覆，見上）、<code>'request timeout'</code>、<code>'client cleared'</code>、<code>'invalid response'</code>、<code>'connection lost'</code>；收件 topic 之訂閱或請求之發布失敗則 reject 該錯誤（訂閱失敗者不發布）。
 <code>'invalid response'</code> 為有等待者之回應形狀不合法（<code>func</code> 非非空字串、<code>mode</code> 非 <code>output</code>，或 <code>output.state</code> 非 <code>success</code>／<code>error</code>；<code>mode:'input'</code> 之訊息會被忽略）。
 <code>'connection lost'</code> 為斷線後重連而 broker 未保留本端之 session（未指定 clientId 者必然如此）時，斷線前仍在等待之請求：其回應可能已遺失，故不再等待；
 請求可能已被執行，重送非冪等之請求前須自行確認。斷線期間才發出之請求不受影響。</p>
 <p>請求預設 300000 毫秒逾時（可由建構 <code>opt.timeout</code> 或每次呼叫之 <code>optReq.timeout</code> 覆蓋，<code>0</code> 表不逾時）；
-逾時只代表呼叫端不再等待，<strong>不取消</strong>服務端之執行（呼叫自身提供之服務而當下離線者，逾時後上線仍會發布）。
-<code>clear()</code> 會使等待中請求 reject <code>'client cleared'</code>，其後之呼叫亦立即以同字串 reject。</p>
+逾時只代表呼叫端不再等待，<strong>不取消</strong>服務端之執行。逾時當下尚未送出之請求（離線而等待上線者）不再送出，其後上線亦然。
+<code>clear()</code> 會使等待中請求 reject <code>'client cleared'</code>，其後之呼叫亦立即以同字串 reject（先於引數之檢查，不論是否已斷線）。</p>
 <p><code>optReq</code>：<code>timeout</code>（本次呼叫之逾時毫秒數，無效者改用建構值）；<code>onTrace</code>（本次呼叫之觀察回調 <code>(e) =&gt; {}</code>，<code>e</code> 為凍結之事件物件 <code>{ type, ... }</code>，
 依序為 <code>start</code>、<code>timeout</code>（僅逾時者）、<code>settle</code>，<code>timeout</code> 為 <code>0</code> 時不呼叫；其拋錯與回傳之 rejection 皆忽略）；
 <code>debug</code>、<code>funLog</code>（本次呼叫之無效值警告，同建構之同名選項）。</p></li></ul></dd>
@@ -832,7 +885,7 @@ QoS 2 之限制：PUBREC 於收到時即送出，訊息只存在本行程記憶�
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="WPubsubClientComu.mjs.html">WPubsubClientComu.mjs</a>, <a href="WPubsubClientComu.mjs.html#line124">line 124</a>
+        <a href="WPubsubClientComu.mjs.html">WPubsubClientComu.mjs</a>, <a href="WPubsubClientComu.mjs.html#line157">line 157</a>
     </li></ul></dd>
     
 
@@ -1004,7 +1057,7 @@ await wpcB.clear()</code></pre>
                 </td>
             
 
-            <td class="description last"><p>函數名稱陣列, 空陣列代表僅調用不提供服務(不訂閱任何請求topic; 首次調用時才訂閱自己之收件topic); 請求topic <code>&lt;serviceName&gt;:&lt;func&gt;</code> 之 UTF-8 逾 65535 位元組者不訂閱(其餘照常), 以 console.log 記錄固定詞彙 <code>subscribe topic catch</code> 與固定訊息 <code>invalid topic: ...</code>(不含主題)</p></td>
+            <td class="description last"><p>函數名稱陣列, 空陣列代表僅調用不提供服務(不訂閱任何請求topic; 首次調用時才訂閱自己之收件topic); 請求topic <code>&lt;serviceName&gt;:&lt;func&gt;</code> 之 UTF-8 逾 65535 位元組或格式不正確(含未配對之代理碼元)者不訂閱(其餘照常), 以 console.log 記錄固定詞彙 <code>subscribe topic catch</code> 與固定訊息 <code>invalid topic: ...</code>(不含主題)</p></td>
         </tr>
 
     
@@ -1044,7 +1097,7 @@ await wpcB.clear()</code></pre>
                 </td>
             
 
-            <td class="description last"><p>設定選項, 原樣交給WPubsubClient檢測與使用(檢測規則見其說明; opt.url、opt.port、opt.token、opt.clientId給了而無效或opt非一般物件即拒絕建構; opt.handleMessage不收, 給了即拒絕建構)</p>
+            <td class="description last"><p>設定選項, 於建構時各鍵讀取一次, 本類別與其內之WPubsubClient用同一份值(檢測規則見WPubsubClient之說明; opt.url、opt.port、opt.token、opt.clientId、opt.maxMessageBytes給了而無效或opt非一般物件即拒絕建構; opt.handleMessage不收, 給了即拒絕建構)</p>
                 <h6>Properties</h6>
                 
 
@@ -1190,7 +1243,7 @@ await wpcB.clear()</code></pre>
                 </td>
             
 
-            <td class="description last"><p>連線時用來驗證的 Token(亦用於遮罩拒絕值內之憑證), 字串, UTF-8 至多 65535 位元組, 給了而非字串或超長即拒絕建構</p></td>
+            <td class="description last"><p>連線時用來驗證的 Token(亦用於遮罩拒絕值內之憑證), 字串, UTF-8 至多 65535 位元組, 給了而非字串、超長或格式不正確即拒絕建構</p></td>
         </tr>
 
     
@@ -1315,6 +1368,49 @@ await wpcB.clear()</code></pre>
             
 
             <td class="description last"><p>斷線後重新連線的間隔時間（毫秒）</p></td>
+        </tr>
+
+    
+
+        <tr>
+            
+                <td class="name"><code>maxMessageBytes</code></td>
+            
+
+            <td class="type">
+            
+                
+<span class="param-type">Number</span>
+|
+
+<span class="param-type">String</span>
+
+
+
+            
+            </td>
+
+            
+                <td class="attributes">
+                
+                    &lt;optional><br>
+                
+
+                
+
+                
+                </td>
+            
+
+            
+                <td class="default">
+                
+                    <code>104857600</code>
+                
+                </td>
+            
+
+            <td class="description last"><p>單一發布(含請求與回應)之封包大小上限, 整數1~2147483647, 給了而無效即拒絕建構, 見WPubsubClient</p></td>
         </tr>
 
     
@@ -1524,7 +1620,9 @@ await wpcB.clear()</code></pre>
     <dt class="tag-description">Description:</dt>
     <dd class="tag-description"><ul class="dummy"><li><p>建立一個支援 Token 驗證與 LevelDB 持久化儲存的 MQTT Server</p>
 <p>建構為同步, 內部非同步啟動 aedes broker(須Node.js 22.19以上); 埠於建構時即開始監聽, 連線待broker就緒才處理.
-broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clear()依序關閉broker, server與LevelDB.
+broker啟動失敗(如storage被他處占用)以'broker-error'事件通知; clear()依序關閉broker, server與LevelDB: 一步失敗仍執行其後各步(埠與資料庫照常釋放), 最後以第一個錯誤reject; 並行與重複呼叫共用同一次收尾、得同一結果.
+監聽尚未開始(opt.host之位址解析未完成)時呼叫clear()者, 待監聽開始或失敗後才關閉, 完成後該埠必已釋放; 呼叫clear()之後不再派發'server-listen'.
+'publish'事件之引數依序為clientId、topic、message、qos; 非本套件格式之訊息(他種MQTT用戶端所發布, 如非JSON之文字、二進位資料)message為'', 另以最後一個引數raw交出訊息內容位元組之副本(Uint8Array), 本套件格式者無此引數; 內容恰為'{}'者視為本套件格式.
 訂閱時讀取保留訊息失敗(資料庫於讀取中被關閉、紀錄無法解碼等)亦以'broker-error'事件通知(拋出值為原錯誤), 該次訂閱之保留訊息中止送達, 訂閱本身照常生效.
 刪除舊遺囑(連線時、正常斷線時等)失敗亦以'broker-error'事件通知(拋出值為原錯誤), 連線與斷線照常進行; 連線時帶新遺囑者, 新遺囑以同一clientId寫入而覆寫舊紀錄, 其餘情形(連線未帶遺囑、正常斷線)未刪除之舊紀錄留在storage.
 遺囑須可發布: 主題須為合法主題名(非空字串、不含'#'與'+')、至多100層且通過發布授權(不得以'$SYS/'開頭); 不合者連線以CONNACK returnCode 5(Not authorized)拒絕, 並以'broker-error'通知.
@@ -1534,7 +1632,7 @@ broker只接受MQTT 3.1.1(與3.1)之連線, MQTT 5之連線以CONNACK returnCode
 'subscribe'事件之subscriptions含被拒者(qos為128). 已持久化之訂閱於重連還原時不受上限限制.
 用戶端送來之單一封包大小上限為opt.maxMessageBytes(預設104857600), 以MQTT封包之線上大小(固定標頭加其後全部)計: 恰等於上限者照收, 多1位元組即中斷該連線(MQTT 3.1.1無「訊息過大」之回覆), 不派發該訊息,
 並以'client-error'通知(訊息為'packet too large'; 連線封包因尚無clientId而不通知). 此上限適用於每一種封包, 含帶token之連線封包(CONNECT): 須大於token與clientId(及遺囑)所占之大小, 否則全部用戶端皆連不上. 伺服端送出者不受此限.
-被中斷之用戶端(含本套件之用戶端)於重連後會重送尚未確認之QoS 1、2訊息, 超過上限之訊息因而使連線反覆中斷, 直到該用戶端clear(): 上限須大於用戶端會送出之最大訊息.
+被中斷之用戶端於重連後會重送尚未確認之QoS 1、2訊息, 超過上限之訊息因而使連線反覆中斷, 直到該用戶端clear(): 上限須大於用戶端會送出之最大訊息; 本套件之用戶端以其同名選項(預設相同)於送出前即拒絕, 改動本選項者用戶端須一併改為相同之值.
 通過驗證前, 每一連線至多收取524288位元組(固定): 超過即中斷該連線, 不回覆任何封包, 亦不進行驗證.
 每一來源之連線數不設上限, 由部署端(防火牆、反向代理)限制.</p>
 <p>未給opt.tokens(或為空陣列)者允許所有連線, 並於開始監聽前固定輸出一次警告(不受opt.debug控制): opt.funLog為函數者以(標籤, { fn, reason: 'noAuthenticate' })交給它, 否則console.warn.</p>
@@ -1548,7 +1646,7 @@ broker只接受MQTT 3.1.1(與3.1)之連線, MQTT 5之連線以CONNACK returnCode
     
     <dt class="tag-source">Source:</dt>
     <dd class="tag-source"><ul class="dummy"><li>
-        <a href="WPubsubServer.mjs.html">WPubsubServer.mjs</a>, <a href="WPubsubServer.mjs.html#line161">line 161</a>
+        <a href="WPubsubServer.mjs.html">WPubsubServer.mjs</a>, <a href="WPubsubServer.mjs.html#line167">line 167</a>
     </li></ul></dd>
     
 
@@ -1846,7 +1944,7 @@ broker只接受MQTT 3.1.1(與3.1)之連線, MQTT 5之連線以CONNACK returnCode
                 </td>
             
 
-            <td class="description last"><p>可接受的連線 token 列表(非空字串之陣列)；未給或空陣列則允許所有連線(啟動時固定輸出一次警告)；給了而非非空字串之陣列(如字串、['']、[undefined])即拒絕建構；白名單與是否驗證於建構時定案, 其後改寫該陣列不影響</p></td>
+            <td class="description last"><p>可接受的連線 token 列表(非空字串之陣列)；未給或空陣列則允許所有連線(啟動時固定輸出一次警告)；給了而非非空字串之陣列(如字串、['']、[undefined])或其元素格式不正確(含未配對之代理碼元)即拒絕建構；白名單與是否驗證於建構時定案, 其後改寫該陣列不影響</p></td>
         </tr>
 
     
@@ -2074,7 +2172,7 @@ broker只接受MQTT 3.1.1(與3.1)之連線, MQTT 5之連線以CONNACK returnCode
         
 <div class="param-desc">
     <ul>
-<li>傳回一個具有 <code>clear</code> 方法的事件物件(以 <code>on()</code> 監聽上列事件), <code>clear()</code> 依序關閉broker、server與LevelDB並回傳Promise</li>
+<li>傳回一個具有 <code>clear</code> 方法的事件物件(以 <code>on()</code> 監聽上列事件), <code>clear()</code> 依序關閉broker、server與LevelDB並回傳Promise(重複呼叫回傳同一個)</li>
 </ul>
 </div>
 
@@ -2117,7 +2215,7 @@ broker只接受MQTT 3.1.1(與3.1)之連線, MQTT 5之連線以CONNACK returnCode
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Mon Dec 28 2026 07:24:00 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Tue Dec 29 2026 09:04:28 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>

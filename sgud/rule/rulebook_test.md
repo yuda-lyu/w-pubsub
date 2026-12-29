@@ -39,7 +39,7 @@
 | T-OPT-CID-01/02、T-HOST-01~04、T-COMU-SVC-01a | 見 R-OPT-02(`clientId` 嚴格讀取)、R-OPT-06(`opt.host`)、R-COMU-08(建構之保留前綴) | `test/api-opt.test.mjs` |
 | T-COMU-ISO-01~03、T-COMU-REPLY-01、T-COMU-SVC-01b、T-COMU-INBOX-01 | 見 R-COMU-08(呼叫端互不可見、訂閱分離、信任邊界之記錄、`replyTo` 驗證、`reqServiceFunc` 之保留前綴、`clientId` 長度上限與收件 topic) | `test/api-comu-iso.test.mjs` |
 | T-SESS-01~08 | 見 R-SESS-01(clean session、死 session 不排隊、持久 session 只留收件 topic、不補收、`'connection lost'`、有給 clientId 而 broker 遺失 session、未給 clientId 之提供者為 clean)、R-COMU-08(T-SESS-06:收件 topic 之訂閱被拒後重試) | `test/api-session.test.mjs` |
-| T-HM-01~23 | 見 R-HANDLE-01(`opt.handleMessage`:讀取與型別、依序處理、成功才確認、失敗重連重送、`clear()`、`WPubsubClientComu` 拒收、舊呼叫之確認) | `test/api-handle-msg.test.mjs` |
+| T-HM-01~24 | 見 R-HANDLE-01(`opt.handleMessage`:讀取與型別、依序處理、成功才確認、失敗重連重送、`clear()`、`WPubsubClientComu` 拒收、舊呼叫之確認、確認後刪除紀錄) | `test/api-handle-msg.test.mjs` |
 | T-CL-01~10 | 見 R-CLIENT-09(`clear()`:斷線後在途發布、等候期間斷線、已連線仍先送完、`offline`／`reconnect` 監聽器內呼叫不再重連、連線建立中、與 `handleMessage` 併用、等候訂閱確認期間斷線、中止清單不累積) | `test/api-clear.test.mjs` |
 | T-SUBMAX-01~07、T-AUTHZ-01/02、T-VER-01 | 見 R-BROKER-06(訂閱上限與授權回呼)、R-BROKER-07(MQTT 版本) | `test/api-sub-limit.test.mjs` |
 | R-PERSIST-04、05 | broker 重啟後離線之 QoS 2 依序各一次補收;已送達未確認之 QoS 1(`handleMessage` 處理中)重啟後重送,確認後自持久化移除 | `test/api-persistence.test.mjs` |
@@ -51,6 +51,13 @@
 | T-KNOWN-01~04 | 見 R-OPT-07(未宣告之選項鍵之提示:四個入口、不重複) | `test/api-server-limits.test.mjs` |
 | T-MAXMSG-01~05、T-PREAUTH-01~05 | 見 R-BROKER-11(單一封包上限、通過驗證前之收取量上限) | `test/api-server-limits.test.mjs` |
 | T-PWAIT-01~07 | 見 R-COMU-09(提供服務端之等待終點) | `test/api-comu-wait.test.mjs` |
+| T-CW-01~15 | 見 R-CLIENT-10(`clear()` 了結等待上線者與其後之呼叫;子行程自然結束) | `test/api-clear-waiters.test.mjs` |
+| T-PG-01~16 | 見 R-CLIENT-11(內容取呼叫當下)、R-CLIENT-10 第 6 點與 R-COMU-06(`clear()` 之後不論引數)、R-CLIENT-12(`opt.maxMessageBytes`)、R-CLIENT-13(字串格式) | `test/api-publish-guard.test.mjs` |
+| T-RAW-01~05 | 見 R-MSG-01(非本套件格式者之 `raw`,三處一致) | `test/api-raw-payload.test.mjs` |
+| T-WIRE-01~10 | 見 R-COMU-04、R-COMU-05(不呼叫 Error 之 `toJSON`、`__proto__` 鍵、循環、JSON 語意) | `test/api-comu-wire.test.mjs` |
+| T-COPT-01~04 | 見 R-OPT-02、R-OPT-07(`WPubsubClientComu` 之 opt 快照) | `test/api-comu-opt.test.mjs` |
+| T-IEV-01~06 | 見 R-EVENT-06(移除全部監聽器後功能照常;自行派發者不觸發內部處理) | `test/api-internal-events.test.mjs` |
+| T-SCL-01~09 | 見 R-BROKER-12(伺服器端 `clear()`) | `test/api-server-clear.test.mjs` |
 
 ### 埠與資料夾分配(固定,≥ 8000,各測試檔不同)
 
@@ -80,7 +87,7 @@
 | `api-sub-limit.test.mjs` | 8785(各案依序起 server) | `test/_tmp/api-sub-limit/` 下各案一夾 |
 | `api-clear-waiters.test.mjs` | 8786(T-CW-10 依序起 server;其餘案以 `listen(0)` 取得之埠〔離線案為無人監聽、T-CW-03 與 T-CW-04 起 broker〕,`tools/childClearExit.mjs` 各子行程用 `listen(0)` 取得之埠、只綁 127.0.0.1) | `test/_tmp/api-clear-waiters/` 下各案一夾(`t03`、`t04`、`t10-1`、`t10-2`,各子行程一夾) |
 
-`api-server-limits.test.mjs`、`api-comu-wait.test.mjs` 不占固定埠:各案先以 `listen(0)` 取得空埠、只綁 127.0.0.1;資料於 `test/_tmp/api-server-limits/`、`test/_tmp/api-comu-wait/` 下.
+`api-server-limits.test.mjs`、`api-comu-wait.test.mjs` 不占固定埠:各案先以 `listen(0)` 取得空埠、只綁 127.0.0.1;資料於 `test/_tmp/api-server-limits/`、`test/_tmp/api-comu-wait/` 下.`api-publish-guard`、`api-raw-payload`、`api-comu-wire`、`api-comu-opt`、`api-internal-events`、`api-server-clear` 六檔同此,資料於 `test/_tmp/` 下同名之夾.
 
 8766-8769 為探測腳本(`./tmp/`)保留,不入測試.
 
@@ -108,6 +115,10 @@
 | `test/tools/childCommon.mjs`(子行程之共用:回送位址綁定、取埠、了結、安全逾時、結果輸出;2026-12-12 ps1091 自 `childLongTopic.mjs` 抽出) | `api-topic-limit.test.mjs`、`api-token-limit.test.mjs` |
 | `src/genReportListenerError.mjs`、`test/tools/childListenerThrow.mjs` | `api-listener-isolation.test.mjs` |
 | `src/chkTopicPub.mjs`(新) | `api-comu-rpc.test.mjs`、`unit-chk-topic-pub.test.mjs` |
+| `src/toWire.mjs`(2026-12-29 新) | `api-comu-wire.test.mjs`、`api-comu-rpc.test.mjs`、`api-opt.test.mjs`;另以新舊兩版對拍不含 Error 之值(做法見經驗檔) |
+| `src/msgPayload.mjs`(2026-12-29 新) | `api-raw-payload.test.mjs`、`api-publish-guard.test.mjs`、`api-handle-msg.test.mjs`、`api-roundtrip.test.mjs`、`api-comu-rpc.test.mjs` |
+| `src/chkWellFormed.mjs`(2026-12-29 新) | `api-publish-guard.test.mjs`、`api-topic-limit.test.mjs`、`api-token-limit.test.mjs` |
+| 伺服器端 `clear()`、`listen` 之部分 | 另跑 `api-server-clear.test.mjs`、`api-clear-waiters.test.mjs`(T-CW-09、15)、`api-opt.test.mjs`(攔下 `listen` 之替身) |
 | `test/tools/pubsubTestHelper.mjs`(含 `injectPersistenceDelay`、`captureBroker`、`capturePersistence`、`captureLog`、`spyMqttConnect`) | 全部 |
 | 升級 aedes、aedes-persistence、aedes-persistence-level、mqtt | 全部,另驗 R-ARCH-04 |
 | 升級 wsemi | 全部;`maskDiagErr` 之行為改變時另對照 R-COMU-04 之限制(含憑證之各型 Error 實際送一次);`evEmit` 之行為改變時對照 R-EVENT-01~05 |
@@ -123,6 +134,8 @@
 - **`server-listen` 不保證 broker 已建立**(2026-12-11 實測):`server.listen` 於建構時立即執行(R-ARCH-02),`Aedes.createBroker` 為 async 而較晚完成;要讀 broker 內部(`broker.clients`、持久化)之測試以 `captureBroker()` 之 `ready()` 等其建立,不以 `server-listen` 為準(`api-session.test.mjs` 之 `before` 曾因此偶發取不到 broker).
 - **服務調用之訊息走向**(2026-12-11 起,R-COMU-08):請求在 `<serviceName>:<func>`(只有提供者訂閱),回應在呼叫端之 `wpubsub/res/<clientId>`(`replyTo`);以 raw 用戶端扮演服務端或呼叫端之測試須照此組訊息(回應發至請求之 `replyTo`,請求須帶有效 `replyTo`).呼叫端之收件 topic 於首次調用才訂閱,只提供服務者之訂閱仍只有請求 topic.
 - **測試替身 `injectPersistenceDelay`**(`test/tools/pubsubTestHelper.mjs`):於 aedes-persistence-level 之 async 實作暫時替換 `setup`(broker 啟動變慢)、`outgoingEnqueueCombi`(QoS1/2 發布後之持久化寫入變慢,使較早者被超車)、`incomingDelPacket`(以 `incomingDelHook` 事件閘門扣住特定 client 之 PUBCOMP);回傳 `restore()`,須於 `afterEach`/`finally` 呼叫;aedes 持久化結構改變時明確拋錯而非靜默失效.閘門之屏障計時器(`setTimeout(…,1)`)依 Node 同時長計時器依建立順序觸發之保證,使 `WPubsubClientComu` 之 1 ms 脫勾處理必先執行.
+
+- **攔下 `dns.lookup` 之替身**(2026-12-29):Node 26 之 `server.listen(port, host)` 以 `{ all: true }` 查詢,回呼須給 `[{ address, family }]` 之陣列;給單一位址者監聽位址成為 `undefined` 而改聽全部介面(`::`),測試仍可能通過.替身依 `options.all` 分別回傳,並斷言 `server-listen` 事件之 `address` 為 127.0.0.1.
 
 ### 機械變異檢查(2026-12-06,排程第 958 項;主控 `mutcheck` 試行)
 
@@ -231,3 +244,24 @@
 
 - 作法:逐項把一條規則改回或改錯,以載入時改讀 `src` 之修改複本執行對應之測試檔(版控內之檔不動);基準全綠.43 項皆轉紅且失敗者為預期之案,無存活.
 - 涵蓋:啟動提示(拿掉、只在 `debug` 時、有 `tokens` 亦提示、延到監聽後、不經 `funLog`、等級、只認未給、早於 opt 檢測)8 項;未宣告鍵(四個入口各不傳 `known`、重複提示、登記未移除、清單漏鍵)10 項;大小上限(不傳入 broker、寬鬆讀取、預設與上下界、包裝拿掉、界線、固定值過小、未還原)11 項;等待終點(無監聽器不回覆、拋錯或覆寫 `emit` 誤判、不設上限、非固定訊息、`0` 亦計時、上限寫死、`clear()` 不中止或仍等待、未處理之拒絕、`clear()` 後仍發布、清單未移除、訊息被遮罩)14 項.
+
+#### 2026-12-29(ps1765,外審發現之修正,相對提交 `7f0ad86` 之改動行)
+
+- 指令:`mutcheck.mjs <套件根> --test-files <20 個測試檔> --test-timeout 20000 --bail`(測試檔:`api-comu-opt`、`api-raw-payload`、`api-server-clear`、`api-comu-wire`、`api-publish-guard`、`api-internal-events`、`api-sub-arg`、`api-unsub-arg`、`api-pub-qos`、`api-client-online`、`api-comu-rpc`、`api-comu-iso`、`api-token-limit`、`api-server-limits`、`api-topic-limit`、`api-comu-wait`、`api-opt`、`api-clear`、`api-clear-waiters`、`api-handle-msg`;基準 409 passing、0 failing).
+- 首輪:`killed 187/200 survived 12 timeout 1 invalid 0 base-reds 0 sampled 200/518 crash-only 0 lingered 22 timeout-sync 1 lines 189/189`.
+- 存活 12 項中 4 項屬鑑別力缺口,補案後重跑 4/4 轉被殺:伺服器端 `opt.tokens` 只測過第 1 項(補第 0 項,T-PG-12);`JSON.rawJSON()` 所得者未測(2 項,T-WIRE-07);離開一層時未移除副本者,同一物件於後處沿用前處所讀之值(T-WIRE-08).
+- 逾時 1 項為同步無窮迴圈(`while` 內之 `path.pop()` 移除),T-WIRE-07 走到即懸置.
+- 不等價而未補案 1 項:`isWhole` 之 `toString.call(o)` → `undefined`,使提早判定失效而改由其後逐型別確認.首輪時與原碼有兩處不同,皆錯在原碼:包裝值自訂標籤為 `Object`、`Array` 者(已修,T-WIRE-07);BigInt 包裝值而沒有字串型別標籤者(未修,見 R-COMU-04 之限制;補案只能釘住錯誤之輸出,故不補).
+- 等價 7 項:
+
+| 項 | 變異 | 等價之理由 |
+|---|---|---|
+| `inner` 之初值 `onMessage: null` | 移除 | 只以真假判斷讀取 |
+| `errCleared`、`errMsgSize` 之 `return ''`(2 項) | → `undefined` | 只以真假判斷使用 |
+| `snapOptClient` 之 `enumerable: true` | 移除 | `getOptReader` 之取值含不可列舉者;可列舉與否只影響未宣告鍵之提示,而快照只含已宣告之鍵 |
+| 請求之 `errMsgSize(…, 2, …)` | `2` → `3` | `getPubSize` 只以 `qos > 0` 判斷 |
+| `isWhole` 之 `catch` 內 `return false` | 清空 | `some` 之回呼回傳 `undefined`,同為假 |
+| `conv` 之 `x === null \|\| typeof x !== 'object'` | `\|\|` → `&&` | 為省去 `isRealError` 之捷徑,其對 `null` 與原始值皆回 `false` |
+
+- 修正 `isWhole` 後之改動行(`src/toWire.mjs:59-60`,測試檔 `api-comu-wire`、`api-comu-rpc`):`killed 9/11 survived 2`,存活 2 項皆使提早判定失效,同上列不等價之 1 項;改回修正前者(`--custom`)由 T-WIRE-07 轉紅.
+- 單一行程依序執行(`--bail` 即 `--no-parallel`)時,同一選項警告只輸出一次,斷言警告之案須先 `resetWarned()`,否則基準即紅(見經驗檔).

@@ -2,6 +2,7 @@ import assert from 'assert'
 import net from 'net'
 import { mock } from 'node:test'
 import {
+    countWaiters,
     getTmpDir,
     cleanDir,
     waitEvent,
@@ -15,7 +16,7 @@ import {
 //對應規則帳本R-CLIENT-02
 //
 //時間以假時鐘決定性表達(不以量測毫秒): 呼叫前凍結setInterval(node:test之mock.timers, 不tick), 完成若仍須等任何輪詢週期到來, 便永不完成(防懸置上限用真實計時器)
-//keyOnline為WPubsubClient內部等待上線所用之事件名稱(白箱), 其listenerCount即為「等待上線中之呼叫數」
+//countWaiters(白箱)為「等待上線中之呼叫數」; 以下案名與訊息所稱之「等待監聽」指其登記
 describe('api-client-online', function() {
 
     this.timeout(60000)
@@ -23,7 +24,6 @@ describe('api-client-online', function() {
     let port = 8772 //各測試檔須使用不同port
     let dir = getTmpDir('api-client-online')
     let token = 'token-for-client-online'
-    let keyOnline = '__online__'
 
     let srv = null
 
@@ -121,7 +121,7 @@ describe('api-client-online', function() {
             let c = await startClientConnected({ port, token, clientId: `co-b-${op.name}`, timeReconnect: 300 })
             try {
                 let pmOp = op.run(c.wpc, t)
-                assert.ok(c.wpc.listenerCount(keyOnline) === 0, '已online不應掛等待上線之監聽')
+                assert.ok(countWaiters(c.wpc) === 0, '已online不應掛等待上線之監聽')
                 let res = await guard(pmOp, 10000, `已online之${op.name}`)
                 assert.strict.deepStrictEqual(res, op.expect(t))
             }
@@ -144,14 +144,14 @@ describe('api-client-online', function() {
                 calls.push({ op, t: `co/c/${op.name}/2` })
             })
             let pms = calls.map((x) => x.op.run(c.wpc, x.t))
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), calls.length, '尚未上線時每個呼叫各掛一個等待監聽')
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), calls.length, '尚未上線時每個呼叫各掛一個等待監聽')
 
             await pmConn
             let ress = await guard(Promise.all(pms), 10000, '多個等待者於connect後全部完成')
             calls.forEach((x, i) => {
                 assert.strict.deepStrictEqual(ress[i], x.op.expect(x.t), `${x.op.name} ${x.t}`)
             })
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), 0, '全部完成後等待監聽須歸零')
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), 0, '全部完成後等待監聽須歸零')
 
             //功能無誤: 訂閱後發布, 收得到
             mock.timers.reset()
@@ -191,13 +191,13 @@ describe('api-client-online', function() {
         try {
             let pmConn = waitEvent(c.wpc, 'connect')
             let pms = ops.map((op) => op.run(c.wpc, `co/d/${op.name}`))
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), ops.length)
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), ops.length)
             assert.strict.deepStrictEqual(caps.length, ops.length, '每個等待者各有一個等待上限之計時器')
 
             await pmConn
             await guard(Promise.all(pms), 10000, '三個等待者完成')
 
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), 0, '內部等待監聽須歸零')
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), 0, '內部等待監聽須歸零')
             assert.strict.deepStrictEqual(c.wpc.listenerCount('connect'), nConnect, '使用者之connect監聽數須回到原值')
             assert.ok(caps.every((h) => cleared.has(h)), '等待上限之計時器須皆已清除(否則行程被拖住最久201秒)')
         }
@@ -260,19 +260,19 @@ describe('api-client-online', function() {
             c = await startDeadClient('co-h')
             let os = ops.map((op) => pending(op.run(c.wpc, `co/h/${op.name}`)))
             await flush()
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), ops.length, '逾時前等待監聽仍在')
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), ops.length, '逾時前等待監聽仍在')
 
             mock.timers.tick(200999)
             await flush()
             assert.ok(os.every((o) => o.settled === null), '200999ms時不應已逾時')
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), ops.length, '逾時前等待監聽仍在')
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), ops.length, '逾時前等待監聽仍在')
 
             mock.timers.tick(1)
             await flush()
             os.forEach((o, i) => {
                 assert.strict.deepStrictEqual(o.settled, { ok: false, err: 'exceeded attemptNum' }, ops[i].name)
             })
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), 0, '逾時後等待監聽須移除')
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), 0, '逾時後等待監聽須移除')
         }
         finally {
             if (c) {
@@ -328,13 +328,13 @@ describe('api-client-online', function() {
             await stopBroker(c.wpc)
 
             let pms = [c.wpc.subscribe('co/i/t', 1), c.wpc.publish('co/i/t', 'm-i', 1)]
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), 2, '斷線期間之呼叫各掛一個等待監聽')
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), 2, '斷線期間之呼叫各掛一個等待監聽')
 
             let pmConn = waitEvent(c.wpc, 'connect')
             await startBroker()
             await pmConn
             await guard(Promise.all(pms), 10000, '重連後subscribe與publish')
-            assert.strict.deepStrictEqual(c.wpc.listenerCount(keyOnline), 0, '重連後等待監聽須歸零')
+            assert.strict.deepStrictEqual(countWaiters(c.wpc), 0, '重連後等待監聽須歸零')
         }
         finally {
             await c.wpc.clear()
