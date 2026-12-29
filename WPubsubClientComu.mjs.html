@@ -63,8 +63,11 @@ import getDiagSecrets from 'wsemi/src/getDiagSecrets.mjs'
 import WPubsubClient from './WPubsubClient.mjs'
 import chkTopicPub from './chkTopicPub.mjs'
 import chkByteLen from './chkByteLen.mjs'
+import chkWellFormed from './chkWellFormed.mjs'
 import chkClientId from './chkClientId.mjs'
-import clientInner, { keysOptClient, optForwarded } from './clientInner.mjs'
+import clientInner, { keysOptClient } from './clientInner.mjs'
+import { encodeMsg } from './msgPayload.mjs'
+import toWire, { isRealError } from './toWire.mjs'
 import genReportListenerError from './genReportListenerError.mjs'
 
 
@@ -74,9 +77,31 @@ let prefixInbox = 'wpubsub/res/'
 let msgSvcReserved = 'invalid serviceName: must be a string not starting with wpubsub/'
 
 
-//keysOptComu, keysOptReq, 建構之opt與reqServiceFunc之optReq所宣告之鍵(debug為true時, 其餘之鍵以固定訊息提示); opt原樣轉交WPubsubClient, 故含其全部之鍵(handleMessage另行拒絕)
+//keysOptComu, keysOptReq, 建構之opt與reqServiceFunc之optReq所宣告之鍵(debug為true時, 其餘之鍵以固定訊息提示); WPubsubClient之鍵由本層一併讀取後轉交(handleMessage另行拒絕)
 let keysOptComu = [...keysOptClient, 'timeout']
 let keysOptReq = ['timeout', 'onTrace', 'debug', 'funLog']
+
+
+//snapOptClient, 由rd(本層之opt讀取, 每鍵只讀一次之快照)組出交給WPubsubClient之opt: 只含其宣告之鍵且值與本層所讀者相同(兩層各讀一次者, 存取器兩次給不同值時兩層所用之設定不一, 如連線所用之token與遮罩所用者);
+//讀取拋錯者以同樣會拋錯之存取器表示, 由WPubsubClient依該鍵之規則處置(拒絕建構或改用預設); 未給者不列
+function snapOptClient(rd) {
+    let r = {}
+    for (let k of keysOptClient) {
+        let st = rd.status(k)
+        if (st === 'given') {
+            r[k] = rd.read(k)
+        }
+        else if (st === 'unreadable') {
+            Object.defineProperty(r, k, {
+                enumerable: true,
+                get: () => {
+                    throw new Error('unreadable')
+                },
+            })
+        }
+    }
+    return r
+}
 
 
 //msgProcNone, msgProcTimeout, 提供服務者之固定拒絕值: 沒有任何procFun監聽器; 逾opt.timeout仍未回覆pm
@@ -84,14 +109,19 @@ let msgProcNone = 'no procFun listener'
 let msgProcTimeout = 'procFun timeout'
 
 
+//msgCleared, clear()時仍在等待之請求與clear()之後之呼叫之固定拒絕值
+let msgCleared = 'client cleared'
+
+
 /**
  * 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能
  *
  * 以 `reqServiceFunc` 調用服務時，輸入、成功值與拒絕值皆以 JSON 傳輸：
- * 任何深度之 Error 轉為一般物件 `{ name, message, code?, cause?, errors?, ... }`（自有可列舉屬性，不含 `stack`；Error 自定義之 `toJSON` 不採用；呼叫端不會重建 Error 實例）；
+ * 任何深度之 Error 轉為一般物件 `{ name, message, code?, cause?, errors?, ... }`（自有可列舉屬性，不含 `stack`；Error 自定義之 `toJSON` 不採用亦不呼叫；呼叫端不會重建 Error 實例）；
  * 所稱 Error 指真正之錯誤實例（含跨 realm 與 `DOMException`），只具字串 `name`、`message` 之一般物件或類別實例依 JSON 語意傳輸；
  * 拒絕值整份與任何深度之 Error（含輸入與成功值內者）之憑證（網址帳密、密碼類鍵、broker token）遮成 `***`（`DOMException` 之訊息亦同，其 `name`、`message`、`code` 照傳），其餘一般資料不遮；
- * 例外（`maskDiagErr` 之限制）：`code`、`cause`、`errors` 只在類別原型之存取器上，而 `name`、`message` 與自有屬性皆無可遮之內容時，該三者之值不受檢查（`cause`、`errors` 內之 Error 仍會遮），原樣傳送。
+ * 例外（`maskDiagErr` 之限制）：`code`、`cause`、`errors` 只在類別原型之存取器上，而 `name`、`message` 與自有屬性皆無可遮之內容時，該三者之值不受檢查（`cause`、`errors` 內之 Error 仍會遮），原樣傳送；拒絕值為自帶 `toJSON` 之一般物件而其回傳值內含 Error 者，檢查憑證時仍會呼叫該 Error 之 `toJSON`（結果不送出）。
+ * broker token 以字串比對遮罩：長度未達 4 個字元（UTF-16 碼元）者不會被遮（過短之字串會命中一般文字），請使用足夠長之 token。
  *
  * `procFun` 監聽器同步拋錯時，其後之 `procFun` 監聽器不再呼叫，呼叫端收到以該拋出值為拒絕值之回覆；async 監聽器之拒絕亦同（惟其後之監聽器照呼叫）。拋錯或拒絕前 pm 已回覆者，以先前之回覆為準。
  * 拋出值另於本端以 `error` 事件交出（無 `error` 監聽者則以 `console.error` 輸出安全摘要）。監聽器勿回傳 `pm` 本身或其他共用之 Promise，否則其業務上之拒絕會被當成監聽器出錯而通報。
@@ -109,30 +139,33 @@ let msgProcTimeout = 'procFun timeout'
  *
  * `reqServiceFunc(serviceName, func, input, optReq = {})` 回傳 Promise，reject 值為服務端之拒絕值，或下列固定字串：
  * `'invalid serviceName: must be a non-empty string without + or #'`、`'invalid serviceName: must be a string not starting with wpubsub/'`、`'invalid func: must be a non-empty string without + or #'`、
- * `'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'`（以上先於任何訂閱與發布）、
- * `'invalid input: must be serializable to JSON'`、`'invalid result: must be serializable to JSON'`、`'invalid reason: must be serializable to JSON'`、
+ * `'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'`、`'invalid topic: must be a well-formed string'`、`'invalid input: must be serializable to JSON'`、
+ * `'invalid input: must make a packet of at most opt.maxMessageBytes bytes'`（請求之封包逾本端之 `opt.maxMessageBytes`；以上皆先於任何訂閱與發布）、
+ * `'invalid result: must be serializable to JSON'`、`'invalid reason: must be serializable to JSON'`、
+ * `'invalid result: must make a packet of at most opt.maxMessageBytes bytes'`、`'invalid reason: must make a packet of at most opt.maxMessageBytes bytes'`（以上由提供者回覆；末二者為回應之封包逾提供者之 `opt.maxMessageBytes`）、
  * `'no procFun listener'`、`'procFun timeout'`（以上兩者由提供者回覆，見上）、`'request timeout'`、`'client cleared'`、`'invalid response'`、`'connection lost'`；收件 topic 之訂閱或請求之發布失敗則 reject 該錯誤（訂閱失敗者不發布）。
  * `'invalid response'` 為有等待者之回應形狀不合法（`func` 非非空字串、`mode` 非 `output`，或 `output.state` 非 `success`／`error`；`mode:'input'` 之訊息會被忽略）。
  * `'connection lost'` 為斷線後重連而 broker 未保留本端之 session（未指定 clientId 者必然如此）時，斷線前仍在等待之請求：其回應可能已遺失，故不再等待；
  * 請求可能已被執行，重送非冪等之請求前須自行確認。斷線期間才發出之請求不受影響。
  *
  * 請求預設 300000 毫秒逾時（可由建構 `opt.timeout` 或每次呼叫之 `optReq.timeout` 覆蓋，`0` 表不逾時）；
- * 逾時只代表呼叫端不再等待，**不取消**服務端之執行（呼叫自身提供之服務而當下離線者，逾時後上線仍會發布）。
- * `clear()` 會使等待中請求 reject `'client cleared'`，其後之呼叫亦立即以同字串 reject。
+ * 逾時只代表呼叫端不再等待，**不取消**服務端之執行。逾時當下尚未送出之請求（離線而等待上線者）不再送出，其後上線亦然。
+ * `clear()` 會使等待中請求 reject `'client cleared'`，其後之呼叫亦立即以同字串 reject（先於引數之檢查，不論是否已斷線）。
  *
  * `optReq`：`timeout`（本次呼叫之逾時毫秒數，無效者改用建構值）；`onTrace`（本次呼叫之觀察回調 `(e) => {}`，`e` 為凍結之事件物件 `{ type, ... }`，
  * 依序為 `start`、`timeout`（僅逾時者）、`settle`，`timeout` 為 `0` 時不呼叫；其拋錯與回傳之 rejection 皆忽略）；
  * `debug`、`funLog`（本次呼叫之無效值警告，同建構之同名選項）。
  *
  * @param {String} serviceName - 服務名稱, 不得以 wpubsub/ 開頭(否則拒絕建構)
- * @param {Array} funcs - 函數名稱陣列, 空陣列代表僅調用不提供服務(不訂閱任何請求topic; 首次調用時才訂閱自己之收件topic); 請求topic `&lt;serviceName>:&lt;func>` 之 UTF-8 逾 65535 位元組者不訂閱(其餘照常), 以 console.log 記錄固定詞彙 `subscribe topic catch` 與固定訊息 `invalid topic: ...`(不含主題)
- * @param {Object} [opt={}] - 設定選項, 原樣交給WPubsubClient檢測與使用(檢測規則見其說明; opt.url、opt.port、opt.token、opt.clientId給了而無效或opt非一般物件即拒絕建構; opt.handleMessage不收, 給了即拒絕建構)
+ * @param {Array} funcs - 函數名稱陣列, 空陣列代表僅調用不提供服務(不訂閱任何請求topic; 首次調用時才訂閱自己之收件topic); 請求topic `&lt;serviceName>:&lt;func>` 之 UTF-8 逾 65535 位元組或格式不正確(含未配對之代理碼元)者不訂閱(其餘照常), 以 console.log 記錄固定詞彙 `subscribe topic catch` 與固定訊息 `invalid topic: ...`(不含主題)
+ * @param {Object} [opt={}] - 設定選項, 於建構時各鍵讀取一次, 本類別與其內之WPubsubClient用同一份值(檢測規則見WPubsubClient之說明; opt.url、opt.port、opt.token、opt.clientId、opt.maxMessageBytes給了而無效或opt非一般物件即拒絕建構; opt.handleMessage不收, 給了即拒絕建構)
  * @param {String} [opt.url='mqtt://localhost'] - MQTT broker 連線 URL, &lt;協定>://&lt;主機>, 不得帶帳密、埠、路徑、查詢或錨點
  * @param {Number|String} [opt.port=8080] - Broker 連線 port
- * @param {String} [opt.token=''] - 連線時用來驗證的 Token(亦用於遮罩拒絕值內之憑證), 字串, UTF-8 至多 65535 位元組, 給了而非字串或超長即拒絕建構
+ * @param {String} [opt.token=''] - 連線時用來驗證的 Token(亦用於遮罩拒絕值內之憑證), 字串, UTF-8 至多 65535 位元組, 給了而非字串、超長或格式不正確即拒絕建構
  * @param {Number|String} [opt.timeout=300000] - 服務調用之預設逾時毫秒數, 亦為提供服務時等待 procFun 監聽器回覆之上限, 整數0~2147483647, 0代表不逾時, 無效者改用預設
  * @param {String} [opt.clientId] - 指定 Client ID(非空字串, 不得含 +、# 或 /, UTF-8 至多 65523 位元組), 收件topic為 wpubsub/res/&lt;clientId>; 若未指定則自動產生(clean session, 見WPubsubClient)
  * @param {Number|String} [opt.timeReconnect=2000] - 斷線後重新連線的間隔時間（毫秒）
+ * @param {Number|String} [opt.maxMessageBytes=104857600] - 單一發布(含請求與回應)之封包大小上限, 整數1~2147483647, 給了而無效即拒絕建構, 見WPubsubClient
  * @param {Boolean} [opt.debug=false] - 是否於一般之鍵改用預設時, 及有未宣告之選項鍵(如拼錯之鍵名)時輸出警告
  * @param {Function} [opt.funLog] - 警告輸出函數, 僅opt.debug為true時有作用, 未給則用console.warn
  * @throws {Error} serviceName以wpubsub/開頭, 或opt之檢測不通過(見WPubsubClient)
@@ -202,27 +235,18 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
     //bCleared
     let bCleared = false
 
-    //rd, 本層之opt讀取(先於建立WPubsubClient: 本層不收之鍵handleMessage須先拒絕; opt.timeout與opt.token於下方讀取)
-    let rd = getOptReader('w-pubsub WPubsubClientComu', opt, { known: keysOptComu })
+    //rd, 本層之opt讀取: 全部宣告之鍵於此各讀一次(keys, 快照), 本層與WPubsubClient皆用同一份; opt本身給了而非一般物件即拋錯(同WPubsubClient)
+    let rd = getOptReader('w-pubsub WPubsubClientComu', opt, { known: keysOptComu, keys: keysOptComu }).assertOpt()
 
-    //handleMessage, 不收: opt原樣交給WPubsubClient, 服務調用之請求與回應亦經同一用戶端收訊, 給了處理函數會使內部訊息經過它、且確認時點改變; 給了(含函數, 及讀取拋錯)即拒絕建構, 先於任何連線
+    //handleMessage, 不收: 服務調用之請求與回應亦經同一用戶端收訊, 給了處理函數會使內部訊息經過它、且確認時點改變; 給了(含函數, 及讀取拋錯)即拒絕建構, 先於任何連線
     if (rd.status('handleMessage') !== 'absent') {
         throw new Error('invalid opt.handleMessage: must not be given to WPubsubClientComu')
     }
 
-    //wpc, opt原樣轉交: 未宣告之鍵已於上方提示, 登記於optForwarded使WPubsubClient不重複提示(建構為同步, 完成即移除; 其後同一opt直接交給WPubsubClient者照常提示)
-    let wpc = null
-    if (rd.opt === 'object') {
-        optForwarded.add(opt)
-    }
-    try {
-        wpc = new WPubsubClient(opt)
-    }
-    finally {
-        optForwarded.delete(opt)
-    }
+    //wpc, 只轉交WPubsubClient宣告之鍵: 未宣告之鍵已於上方提示, 不重複提示
+    let wpc = new WPubsubClient(snapOptClient(rd))
 
-    //inner, WPubsubClient之內部資訊(實際之clientId與連線狀態之掛鉤), 不屬公開介面
+    //inner, WPubsubClient之內部資訊(實際之clientId、等待上線、連線狀態與收訊之掛鉤), 不屬公開介面
     let inner = clientInner.get(wpc)
 
     //inboxTopic, 本端之收件topic: 呼叫端只訂閱此topic收回應、不訂閱請求topic, 故呼叫端之間收不到彼此之請求與回應
@@ -298,77 +322,11 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         return o
     }
 
-    //isRealError, 真正之錯誤實例(含跨realm與DOMException); 只具字串name、message之一般物件或類別實例不算, 依JSON語意處理
-    let isRealError = (v) => {
-        if (v instanceof Error) {
-            return true
-        }
-        let tag = Object.prototype.toString.call(v)
-        return tag === '[object Error]' || tag === '[object DOMException]'
-    }
-
-    //errToObj, Error轉一般物件: 自有可列舉屬性(排除stack)再補name、message、code、cause、errors
-    let errToObj = (e) => {
-        let o = {}
-        let ks = Object.keys(e)
-        for (let k of ks) {
-            if (k === 'stack') {
-                continue
-            }
-            o[k] = e[k]
-        }
-        let name = e.name
-        if (typeof name === 'string') {
-            o.name = name
-        }
-        let message = e.message
-        if (typeof message === 'string') {
-            o.message = message
-        }
-        let code = e.code
-        if (code !== undefined) {
-            o.code = code
-        }
-        let cause = e.cause
-        if (cause !== undefined) {
-            o.cause = cause
-        }
-        let errors = e.errors
-        if (errors !== undefined) {
-            o.errors = errors
-        }
-        return o
-    }
-
-    //toWire, 轉為JSON可表示之值: 任何深度之Error經遮罩後轉一般物件, 其餘依JSON語意
-    let toWire = (v) => {
-        //seen, 已轉換之Error(含其遮罩副本) → 一般物件: 同一Error回同一物件, 指回祖先之循環(如e.cause=e)即由JSON.stringify偵測而拋錯;
-        //不得靠遞迴到堆疊溢位: 溢位可能發生於maskDiagErr內部而被其吞掉, 送出截斷之巢狀內容, 結果不定
-        let seen = new Map()
-        let s = JSON.stringify(v, function(k, x) {
-            //x為toJSON套用後之值: 原值為Error者仍以原值處理(Error自定義之toJSON〔如AxiosError〕不得繞過遮罩與不傳stack)
-            let o = this[k]
-            let e = isRealError(o) ? o : x
-            if (isRealError(e)) {
-                let r = seen.get(e)
-                if (r === undefined) {
-                    let m = maskDiagErr(e, secrets)
-                    r = errToObj(m)
-                    seen.set(e, r)
-                    seen.set(m, r)
-                }
-                return r
-            }
-            return x
-        })
-        return s === undefined ? undefined : JSON.parse(s)
-    }
-
     //encodeOutput, 服務端之輸出編碼: 拒絕值整份遮罩; 不可序列化者回固定訊息(成功改回報失敗)
     let encodeOutput = (state, v, func) => {
         try {
             let m = state === 'error' ? maskDiagErr(v, secrets) : v
-            return { state, msg: toWire(m) }
+            return { state, msg: toWire(m, secrets) }
         }
         catch (err) {}
         console.log(`procInput output of func[${func}] is not serializable to JSON`)
@@ -378,7 +336,7 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         try {
             let m = maskDiagErr(v, secrets)
             if (isRealError(m)) {
-                return { state, msg: toWire(pickErrBase(m)) }
+                return { state, msg: toWire(pickErrBase(m), secrets) }
             }
         }
         catch (err) {}
@@ -442,8 +400,8 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
                     if (bCleared) {
                         return
                     }
-                    //超長之topic不帶入記錄(固定訊息不含值), 其err即subscribe之固定訊息
-                    console.log(chkByteLen(topic) ? `subscribe topic[${topic}] catch` : `subscribe topic catch`, err)
+                    //超長與格式不正確之topic不帶入記錄(固定訊息不含值), 其err即subscribe之固定訊息
+                    console.log(chkByteLen(topic) &amp;&amp; chkWellFormed(topic) ? `subscribe topic[${topic}] catch` : `subscribe topic catch`, err)
                 })
             // console.log(`subscribe topic[${topic}] done`)
 
@@ -488,10 +446,10 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
             return
         }
 
-        //replyTo, 回應之目的: 須為收件命名空間之下之單一層(wpubsub/res/&lt;clientId>, clientId合chkClientId: 非空、不含+、#、/、至多65523位元組),
+        //replyTo, 回應之目的: 須為收件命名空間之下之單一層(wpubsub/res/&lt;clientId>, clientId合chkClientId: 非空、不含+、#、/、至多65523位元組; 且格式正確, 同WPubsubClient對opt.clientId之檢查),
         //故必為至多65535位元組之可發布topic; 無效即不執行服務亦不回覆, 拋固定詞彙由message處理端記錄(不回顯其值)
         let replyTo = get(message, 'replyTo', '')
-        if (!isstr(replyTo) || !replyTo.startsWith(prefixInbox) || !chkClientId(replyTo.slice(prefixInbox.length))) {
+        if (!isstr(replyTo) || !replyTo.startsWith(prefixInbox) || !chkClientId(replyTo.slice(prefixInbox.length)) || !chkWellFormed(replyTo)) {
             throw new Error(`invalid replyTo`)
         }
 
@@ -545,6 +503,12 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
             id,
             mode: 'output',
             output,
+        }
+
+        //回應之封包逾本端之opt.maxMessageBytes者無法發布: 改回固定訊息, 使呼叫端立即得知而不待逾時
+        let msgBad = inner.errMsgSize(replyTo, encodeMsg(stmg), 2, output.state === 'success' ? 'result' : 'reason')
+        if (msgBad) {
+            stmg.output = { state: 'error', msg: msgBad }
         }
 
         //publish, 回應output至請求者之收件topic
@@ -614,8 +578,8 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         // console.log('procOutput done', topic, message)
     }
 
-    //處理message
-    wpc.on('message', ({ topic, message }) => {
+    //處理message, 經內部掛鉤收訊而不監聽對外之message事件: 使用端移除監聽器者照常收請求與回應, 使用端自行派發之message事件不成為請求或回應
+    inner.onMessage = ({ topic, message }) => {
         // console.log(`message`, topic, message)
 
         //setTimeout脫勾避免卡住mqtt處理其他事件
@@ -643,7 +607,7 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
 
         }, 1)
 
-    })
+    }
 
     //reqServiceFunc(serviceName, func, input, optReq = {})
     //serviceName、func: 非空字串且不含 + 或 #; input: JSON可表示之值(Error會轉一般物件)
@@ -651,6 +615,11 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
     //reject值: 固定字串(invalid serviceName / invalid func / invalid topic / invalid input / invalid result / invalid reason / no procFun listener / procFun timeout / request timeout / client cleared / invalid response / connection lost)、收件topic之訂閱或請求之發布失敗之錯誤, 或服務端之拒絕值(Error轉一般物件、遮憑證)
     let reqServiceFunc = async(serviceName, func, input, optReq = {}) => {
         // console.log('reqServiceFunc...', serviceName, func, input)
+
+        //已clear, 先於引數之檢查與編碼: clear()之後之呼叫不論引數為何皆得同一結果
+        if (bCleared) {
+            return Promise.reject(msgCleared)
+        }
 
         //必須參數, 先於任何副作用: serviceName、func與組出之topic
         if (!isestr(serviceName) || serviceName.indexOf('+') >= 0 || serviceName.indexOf('#') >= 0) {
@@ -666,6 +635,9 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         if (!chkTopicPub(topic)) {
             return Promise.reject('invalid topic: must be a non-empty string without + or # of at most 65535 bytes')
         }
+        if (!chkWellFormed(topic)) {
+            return Promise.reject('invalid topic: must be a well-formed string')
+        }
 
         //optReq, 每次呼叫之timeout覆蓋建構值; onTrace觀察回調
         let rdReq = getOptReader('w-pubsub WPubsubClientComu reqServiceFunc', optReq, { known: keysOptReq })
@@ -675,15 +647,15 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         //input, 先編碼(不可序列化即於訂閱與發布前reject)
         let inp = null
         try {
-            inp = toWire(input)
+            inp = toWire(input, secrets)
         }
         catch (err) {
             return Promise.reject('invalid input: must be serializable to JSON')
         }
 
-        //已clear
+        //讀取optReq或編碼input時(存取器、toJSON)已呼叫clear()者
         if (bCleared) {
-            return Promise.reject('client cleared')
+            return Promise.reject(msgCleared)
         }
 
         //id
@@ -698,6 +670,12 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
             replyTo: inboxTopic,
         }
 
+        //請求之封包逾本端之opt.maxMessageBytes者先於訂閱與發布reject
+        let msgBad = inner.errMsgSize(topic, encodeMsg(stmg), 2, 'input')
+        if (msgBad) {
+            return Promise.reject(msgBad)
+        }
+
         //pmm, 須於發布前登記: 服務端之回應可能先於publish之確認(QoS 2之PUBCOMP)到達(負載下或服務端即為自己時), 若待發布確認後才登記, 該回應會被視為無等待者而丟棄, 請求將永不返回
         //pmm之處理者(pmTimeout內之競賽, 或timeout為0時下方之p.catch)皆於本函式同一次同步執行內掛上(其間無await), 而reject最早來自send之catch或message事件(皆晚於此), 故無須另掛空catch
         let pmm = genPm()
@@ -710,6 +688,8 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         let send = async() => {
             //先確保已訂閱本端之收件topic(SUBACK後才發布, 回應不致先於訂閱生效而遺失); 訂閱失敗即拋(不發布), 由send之catch了結等待者
             await ensureInbox()
+            //收件topic已於先前訂閱而目前離線者: 於此等待上線, 使上線時重新判定是否已了結(由publish自行等待者, 逾時之請求於重連後仍會送出)
+            await inner.waitOnline()
             if (bDone) {
                 return
             }
@@ -756,7 +736,7 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         for (let id of Object.keys(kpPm)) {
             let pm = kpPm[id]
             if (ispm(pm)) {
-                pm.reject('client cleared')
+                pm.reject(msgCleared)
             }
         }
         for (let pmStop of sProcStop) {
@@ -788,7 +768,7 @@ export default WPubsubClientComu
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Mon Dec 28 2026 07:24:00 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Tue Dec 29 2026 09:04:28 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>
