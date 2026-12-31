@@ -11,10 +11,10 @@
 | 檔 | 內容 | 條號或節 |
 |---|---|---|
 | `rulebook.md`(本檔) | 總說明、分冊索引、破壞性與非破壞性變更紀錄 | 〈三、破壞性變更紀錄〉、〈四、變更紀錄〉 |
-| `rulebook_broker.md` | broker 之建立與關閉、連續發布、訂閱數與資料量上限、保留訊息、遺囑、未設驗證之提示 | R-ARCH-01～R-ARCH-05、R-BROKER-05～R-BROKER-12、R-AUTH-02 |
+| `rulebook_broker.md` | broker 之建立與關閉、收路徑之選項、連續發布、訂閱數與資料量上限、保留訊息、遺囑、大量待派發訊息、重疊過濾式之訂閱索引、未設驗證之提示 | R-ARCH-01～R-ARCH-06、R-BROKER-05～R-BROKER-14、R-AUTH-02 |
 | `rulebook_comu.md` | 服務調用之登記、`funcs` 為空、逾時、必須參數與未知回應、topic 分離、提供服務端之等待、已了結者不再送出 | R-COMU-01、R-COMU-02、R-COMU-06～R-COMU-10 |
 | `rulebook_comu_encode.md` | 服務調用之傳輸值:resolve／reject 值之傳回、編碼與憑證遮罩、不可序列化者之 reject | R-COMU-03～R-COMU-05 |
-| `rulebook_session.md` | session 依 clientId 之有無而定、無 session 之重連使等待中之請求 reject;`opt.handleMessage` 成功後才向 broker 確認(測試項目 T-HM) | R-SESS-01、R-HANDLE-01 |
+| `rulebook_session.md` | session 依 clientId 之有無而定、無 session 之重連使等待中之請求 reject;QoS 2 往返中斷後之處理次數;`opt.handleMessage` 成功後才向 broker 確認(測試項目 T-HM) | R-SESS-01、R-SESS-02、R-HANDLE-01 |
 | `rulebook_client.md` | 等待上線、`clear()` | R-CLIENT-02、R-CLIENT-09、R-CLIENT-10 |
 | `rulebook_client_args.md` | 用戶端之引數:`publish` 之 topic 須為可發布之主題、`unsubscribe` 與 `subscribe` 之引數型別、`publish` 之 `qos` | R-CLIENT-03、R-CLIENT-06～R-CLIENT-08 |
 | `rulebook_client_message.md` | 用戶端送出之內容:topic 與 `opt.token` 至多 65535 位元組、送出者為呼叫當下之內容、訊息大小上限 `opt.maxMessageBytes`、寫入 MQTT 字串欄位者須為格式正確之字串、訊息內容之格式與 `raw` | R-CLIENT-04、R-CLIENT-05、R-CLIENT-11～R-CLIENT-13、R-MSG-01 |
@@ -32,6 +32,7 @@
 
 ## 三、破壞性變更紀錄
 
+- 2027-01-01(晚於 1.0.121,ps1583):①改用 aedes 2.2.1(原 2.1.0).對外 API、選項、事件與訊息文字不變;使用端可觀察之差異:QoS 2 之 PUBLISH 後不等 PUBREC 即斷線者可能不送達(他方用戶端);固定 `clientId` 之未完成 QoS 2 往返跨連線累計,至 1000 即拒絕(R-SESS-02);只有未完成往返而無訂閱者重連之 `sessionPresent` 為 `true`;重疊過濾式之在線送達取相符者中最高之 QoS;屬性重複之 MQTT 5 CONNECT 得 0x82(R-BROKER-07).②`opt.storage` 之相對路徑於建構當下定為絕對路徑(原依開庫當下之工作目錄;R-ARCH-06).③持久 session 以重疊過濾式訂閱者不再漏送、重送或被中斷連線(R-BROKER-14).`README.md`〈Breaking changes (aedes 2.2 and the storage path, versions after 1.0.121)〉.
 - 2026-12-31(晚於 1.0.120,fi1952):①重連而 broker 未保留 session 時,只有已送出之請求 reject `'connection lost'`,尚未送出者續等並於上線時送出一次(原以斷線時是否在等待為準;R-SESS-01、R-COMU-10).②讀取引數或序列化期間呼叫 `clear()` 者一律 reject `'client cleared'`(`publish`、`subscribe`、`unsubscribe`;原依是否上線、大小、是否有效而異;R-CLIENT-10 第 6 點).③請求逾時者 `optReq.onTrace` 之 `settle` 事件 `by` 為 `'timeout'`(1.0.120 為 `'pm'`;R-COMU-06).④覆寫 `emit` 而沒有 `message` 監聽器者,事件與 `opt.handleMessage` 之 `raw` 亦各為一份(R-HANDLE-01 第 3 點).詳見 `README.md`〈Breaking changes (requests not sent yet, `clear()` while an argument is read, versions after 1.0.120)〉.
 - 2026-12-29(晚於 1.0.119,ps1925):①服務調用之請求一經拒絕即不再送出:等待上線者與(broker 未保留 session 時)已送出而未獲確認者皆同,並立即釋放其計時器(原只涵蓋等待上線中逾時者;R-COMU-10).broker 保留 session 者仍可能於重連後送達一次.一般 `publish` 之重送不變.②服務調用之請求與回應不再經回傳物件之 `publish` 方法送出(覆寫該方法者觀察不到;R-CLIENT-12),線上內容不變.③`message` 事件與 `opt.handleMessage` 之 `raw` 各為一份位元組(R-HANDLE-01 第 3 點).詳見 `README.md`〈Breaking changes (rejected service requests and `raw`, versions after 1.0.119)〉.
 - 2026-12-29(晚於 1.0.118,ps1765):①因 `clear()` 而起之 reject 值一律為字串 `'client cleared'`(原為 `Error('client disconnecting')`、`Error('Connection closed')`;連線中斷所致者不變),`clear()` 之後之呼叫先於引數檢查即 reject(R-CLIENT-09、R-CLIENT-10、R-COMU-06).②兩個用戶端新增 `opt.maxMessageBytes`,預設 104857600(原不限),超過者該次發布 reject、不送出(R-CLIENT-12).③`publish` 送出呼叫當下之內容,不可序列化者立即 reject(原皆待上線;R-CLIENT-11).④非本套件格式之訊息另帶 `raw`,解析錯誤不再輸出於主控台(R-MSG-01).⑤寫入 MQTT 字串欄位者含未配對之代理碼元即拒絕(R-CLIENT-13).⑥`WPubsubServer.clear()` 只收尾一次、一步失敗仍做完其後各步、先等監聽有結果,其後不派發 `server-listen`(R-BROKER-12).⑦服務調用:Error 之 `toJSON` 不再被呼叫、`__proto__` 鍵照送、逾時而尚未送出之請求不再送出(R-COMU-04、R-COMU-06);移除事件監聽器或自行派發事件不影響內部運作(R-EVENT-06).詳見 `README.md`〈Breaking changes (fixed reject values, client message size, foreign payloads and server `clear()`, versions after 1.0.118)〉.

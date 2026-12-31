@@ -6,7 +6,7 @@
 
 | 檔 | 內容 |
 |---|---|
-| `experience_broker.md` | aedes 0.x → 1.x、1.2.0 → 2.1.0,mqtt 5.16、5.17.0 → 5.18.0 之行為與升版;保留訊息串流之錯誤;遺囑主題之檢查與清理端移除失敗;收取量上限與提供服務端之等待 |
+| `experience_broker.md` | aedes 0.x → 1.x、1.2.0 → 2.1.0、2.1.0 → 2.2.1(緩解是否仍需要之驗法、訂閱索引之缺陷、QoS 2 中斷點之測法),mqtt 5.16、5.17.0 → 5.18.0 之行為與升版;保留訊息串流之錯誤;遺囑主題之檢查與清理端移除失敗;收取量上限與提供服務端之等待 |
 | `experience_client.md` | 事件驅動等待上線(ps814);超長字串欄位、`opt.token`、`unsubscribe`、`subscribe`、`publish` 之 `qos` 等引數檢核(ps1082、ps1091、ps1091b、ps1091c);`clear()` 後殘留之計時器(ps1300) |
 | `experience_comu.md` | 服務調用之編碼、逾時與清理(ds901w、sn901a);topic 分離與 session(ps927b);延後確認 `opt.handleMessage` 之陷阱(ps1282a);編碼、快照與伺服端 `clear()`(ps1765);請求之了結與 mqtt.js 之暫存(ps1925);斷線時請求之歸類、讀引數途中之 `clear()`(fi1952) |
 

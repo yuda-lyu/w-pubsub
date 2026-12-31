@@ -1,4 +1,5 @@
 import net from 'net'
+import { splitPackets } from './mqttRaw.mjs'
 
 
 //startCutProxy, 用戶端與broker間之TCP轉送(皆127.0.0.1), 供測試使連線停在指定之階段後中斷:
@@ -12,8 +13,21 @@ async function startCutProxy(portTo) {
     let socks = new Set()
     let checks = new Set()
 
+    //rule, cutAt所設之條件(未設者null); rest, 設條件後該方向尚未湊成完整封包之位元組
+    let rule = null
+
+    //deads, 已由cutAt中斷之連線兩側: restore()之後才讀到之殘留位元組不得再轉送
+    let deads = new WeakSet()
+
     let forward = (dir, from, to) => {
         from.on('data', (d) => {
+            if (deads.has(from)) {
+                return
+            }
+            if (rule && rule.dir === dir) {
+                forwardUntil(from, to, d)
+                return
+            }
             if (flow[dir]) {
                 to.write(d)
                 return
@@ -23,6 +37,31 @@ async function startCutProxy(portTo) {
                 check()
             }
         })
+    }
+
+    //forwardUntil, 逐一封包轉送, 遇指定型別者即中斷並維持離線: when為before者該封包不送達, 為after者送達後才中斷
+    let forwardUntil = (from, to, d) => {
+        let { packets, rest } = splitPackets(Buffer.concat([rule.rest, d]))
+        rule.rest = rest
+        for (let p of packets) {
+            if (p[0] >> 4 !== rule.type || --rule.nth > 0) {
+                to.write(p)
+                continue
+            }
+            let { when, resolve } = rule
+            rule = null
+            open = false
+            deads.add(from)
+            deads.add(to)
+            if (when === 'after') {
+                to.end(p) //對方讀完後自行關閉, 兩側隨之關閉
+            }
+            else {
+                to.destroy()
+            }
+            resolve()
+            return
+        }
     }
 
     let server = net.createServer((a) => {
@@ -74,6 +113,11 @@ async function startCutProxy(portTo) {
         port: server.address().port,
         pass,
         waitDrop,
+        //cutAt, 於dir方向遇第nth個型別type(MQTT封包型別: 3為PUBLISH, 5為PUBREC, 6為PUBREL, 7為PUBCOMP)之封包時, 於其送達之前(when為before)或之後(after)中斷並維持離線, 直到restore();
+        //須於用戶端連線之前呼叫(封包自連線之起點切分), 回傳之Promise於中斷時完成
+        cutAt: (dir, type, when, nth) => new Promise((resolve) => {
+            rule = { dir, type, when, nth, resolve, rest: Buffer.alloc(0) }
+        }),
         //setTarget, 其後之新連線改轉送至另一埠
         setTarget: (port) => {
             portTo = port

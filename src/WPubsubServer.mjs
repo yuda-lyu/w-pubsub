@@ -1,6 +1,7 @@
 import { Aedes } from 'aedes'
 import aedesPersistenceLevel from 'aedes-persistence-level'
 import net from 'net'
+import path from 'path'
 import { Level } from 'level'
 import isestr from 'wsemi/src/isestr.mjs'
 import iseobj from 'wsemi/src/iseobj.mjs'
@@ -11,6 +12,7 @@ import cstr from 'wsemi/src/cstr.mjs'
 import evem from 'wsemi/src/evem.mjs'
 import evEmit from 'wsemi/src/evEmit.mjs'
 import chkWellFormed from './chkWellFormed.mjs'
+import guardSubs from './guardSubs.mjs'
 import { decodeMsg } from './msgPayload.mjs'
 
 
@@ -42,7 +44,7 @@ function copyTokens(tokens) {
 
 
 //errWillTopic, 遺囑主題之判定(CONNECT端與清理端共用): 可發布回傳'', 否則回傳原因(固定字串, 不帶主題)
-//判準與aedes對一般PUBLISH者相同(lib/handlers/publish.js: 空字串、含#、含+、超過broker.maxTopicLevels層; aedes不匯出該判定), 遺囑之發布不經該處; 非字串者(僅storage內之紀錄可能)亦屬無效
+//判準與aedes對一般PUBLISH者相同(lib/utils.js validateTopicName: 空字串、含#、含+、超過broker.maxTopicLevels層; aedes不匯出該判定); 非字串者(僅storage內之紀錄可能)亦屬無效
 function errWillTopic(topic, maxTopicLevels) {
     if (!isestr(topic) || topic.includes('#') || topic.includes('+')) {
         return 'topic is not a valid topic name'
@@ -86,7 +88,7 @@ function errWillTopic(topic, maxTopicLevels) {
  * @param {Object} [opt={}] - 設定參數物件
  * @param {Number|String} [opt.port=8080] - 要監聽的 TCP 連接埠, 整數1~65535(可為數字字串), 給了而無效即拒絕建構
  * @param {String} [opt.host] - 監聽位址(如'127.0.0.1'只接受本機連線), 非空字串, 給了而無效即拒絕建構; 未給(undefined、null)則監聽全部介面; 位址不存在於本機時以'server-error'事件通知
- * @param {String} [opt.storage='./_db'] - 持久化資料儲存目錄 (LevelDB 路徑), 非空字串, 給了而無效即拒絕建構
+ * @param {String} [opt.storage='./_db'] - 持久化資料儲存目錄 (LevelDB 路徑), 非空字串, 給了而無效即拒絕建構; 相對路徑以建構當下之工作目錄定為絕對路徑, 其後切換工作目錄不影響
  * @param {Array} [opt.tokens=[]] - 可接受的連線 token 列表(非空字串之陣列)；未給或空陣列則允許所有連線(啟動時固定輸出一次警告)；給了而非非空字串之陣列(如字串、['']、[undefined])或其元素格式不正確(含未配對之代理碼元)即拒絕建構；白名單與是否驗證於建構時定案, 其後改寫該陣列不影響
  * @param {Number|String} [opt.maxSubscriptions=1000] - 每一連線可訂閱之相異topic filter數上限, 非負整數(可為數字字串), 0為不限, 給了而無效即拒絕建構; WPubsubClientComu之每一連線訂閱數為funcs之數目加1(收件topic)
  * @param {Number|String} [opt.maxMessageBytes=104857600] - 用戶端送來之單一MQTT封包大小上限(位元組, 含固定標頭), 整數1~2147483647(可為數字字串), 給了而無效即拒絕建構; 亦適用於帶token之連線封包, 須大於token與clientId所占之大小
@@ -180,7 +182,8 @@ function WPubsubServer(opt = {}) {
     let host = rd.strict('host', '', isestr, 'a non-empty string')
 
     //storage, 寫入目標, 給了而非非空字串即拒絕建構(改用預設會使持久化資料靜默寫往他處)
-    let storage = rd.strict('storage', './_db', isestr, 'a non-empty string') //LevelDB路徑
+    //level於建構之後才開庫, 故檢測後即轉為絕對路徑, 其後只用該值(建構後呼叫端切換工作目錄不影響); 須先檢測再轉, path.resolve('')為目前工作目錄
+    let storage = path.resolve(rd.strict('storage', './_db', isestr, 'a non-empty string')) //LevelDB路徑
 
     //tokens, 安全相關: 空陣列代表不驗證、全部放行, 故給了而非「非空字串之陣列」即拒絕建構, 不得改用預設
     //可用的合法 Token 列表取檢測當下之副本, 是否驗證與查詢皆只用此副本(建構後呼叫端改寫其陣列不影響)
@@ -211,8 +214,11 @@ function WPubsubServer(opt = {}) {
     //persistenceInstance
     let persistenceInstance = aedesPersistenceLevel(db)
 
+    //持久session以重疊之過濾式訂閱者, 補正其訂閱索引
+    guardSubs(persistenceInstance)
+
     //保留訊息之串流掛錯誤監聽: aedes以stream.pipe()取用(lib/handlers/subscribe.js)而不監聽來源之error, 讀取失敗(clear()關閉資料庫時仍在讀、紀錄無法解碼等)
-    //即成uncaughtException使行程結束. 有監聽後該次訂閱之保留訊息中止送達, 訂閱本身照常, 錯誤以'broker-error'交出. createRetainedStream一併處理(aedes 2.1.0只用Combi)
+    //即成uncaughtException使行程結束. 有監聽後該次訂閱之保留訊息中止送達, 訂閱本身照常, 錯誤以'broker-error'交出. createRetainedStream一併處理(aedes 2.2.1只用Combi)
     for (let name of ['createRetainedStream', 'createRetainedStreamCombi']) {
         let create = persistenceInstance[name].bind(persistenceInstance)
         persistenceInstance[name] = (...args) => {
@@ -254,8 +260,8 @@ function WPubsubServer(opt = {}) {
         }
     })
 
-    //sweepWills, 遺囑清理(伺服端非正常結束所遺留之紀錄)之讀取: aedes對交給它之遺囑逐筆授權與發布, 其拒絕於批次收齊前無人接(aedes.js _clearWills、lib/utils.js batch),
-    //即成unhandledRejection使行程結束且紀錄不刪, 每次啟動後再發作. 故此路徑上必定發不出者(主題無效、超過層數上限、授權不通過)於此移除並回報(訊息固定, 不帶遺囑內容), 不交給aedes
+    //sweepWills, 遺囑清理(伺服端非正常結束所遺留之紀錄)之讀取: aedes對發不出者(主題無效、超過層數上限、授權不通過)靜默移除(aedes.js _clearWills), 使用端無從得知;
+    //故於此先判定, 移除並以'broker-error'回報(訊息固定, 不帶遺囑內容), 不交給aedes
     let sweepWills = async function*(broker, wills) {
         for await (let will of wills) {
             let reason = errWillTopic(will.topic, broker.maxTopicLevels)
@@ -295,7 +301,7 @@ function WPubsubServer(opt = {}) {
             return authorizePublish.call(this, client, packet, callback)
         }
 
-        //publish: 清理中發布失敗(保留訊息寫入失敗、資料庫已關閉等)之拒絕同樣無人接, 改以'broker-error'交出原錯誤, 並保留紀錄供下一輪
+        //publish: 清理中發布失敗(保留訊息寫入失敗、資料庫已關閉等)者aedes只試一次即移除紀錄; 於此接住, 以'broker-error'交出原錯誤, 並保留紀錄供下一輪
         let publish = broker.publish
         broker.publish = function(...args) {
             let [will, callback] = args //清理端之呼叫形式為publish(will, callback)
@@ -342,24 +348,35 @@ function WPubsubServer(opt = {}) {
         delete socket.read
     }
 
-    //acceptConnect, token通過後之放行: 遺囑之主題無效、超過層數上限或發布授權不通過者以CONNACK returnCode 5拒絕連線, 使該紀錄不寫入storage;
+    //wmWillReason, 遺囑主題不合者之原因(client -> 固定字串), 由takeBadWill記下、acceptConnect取用
+    let wmWillReason = new WeakMap()
+
+    //takeBadWill, 遺囑主題無效或超過層數上限者, 記下原因並自CONNECT封包移除該遺囑; 須於preConnect呼叫: aedes於preConnect之後、authenticate之前自行檢查遺囑主題,
+    //不合者不回CONNACK即斷線(MQTT 3.x), 移除後才走得到authenticate, 由acceptConnect以returnCode 5拒絕(token錯誤者先得4); 連線既必被拒絕, 移除之遺囑不會被存入或發布
+    let takeBadWill = (client, packet) => {
+        if (!packet.will) {
+            return
+        }
+        let reason = errWillTopic(packet.will.topic, client.broker.maxTopicLevels)
+        if (reason) {
+            wmWillReason.set(client, `will ${reason}`)
+            packet.will = undefined
+        }
+    }
+
+    //acceptConnect, token通過後之放行: 遺囑之主題無效、超過層數上限(takeBadWill已判定)或發布授權不通過者以CONNACK returnCode 5拒絕連線, 使該紀錄不寫入storage;
     //client._will為本次CONNECT之遺囑(aedes於authenticate前設定, lib/handlers/connect.js init), 以副本做授權判定, 授權改寫封包者不改到寫入之紀錄
     let acceptConnect = async (client, callback) => {
+        let reason = wmWillReason.get(client)
         let will = client._will
-        if (will) {
-            let reason = errWillTopic(will.topic, client.broker.maxTopicLevels)
-            if (reason) {
-                reason = `will ${reason}`
-            }
-            else if (!await passWill(client.broker, client, { ...will })) {
-                reason = 'publish of the will message is not authorized'
-            }
-            if (reason) {
-                let err = new Error(`connection refused: ${reason}`)
-                err.returnCode = 5 // MQTT 3.1.1: "Connection Refused: not authorized"
-                emit('broker-error', err)
-                return callback(err, false)
-            }
+        if (will && !await passWill(client.broker, client, { ...will })) {
+            reason = 'publish of the will message is not authorized'
+        }
+        if (reason) {
+            let err = new Error(`connection refused: ${reason}`)
+            err.returnCode = 5 // MQTT 3.1.1: "Connection Refused: not authorized"
+            emit('broker-error', err)
+            return callback(err, false)
         }
         releasePreAuth(client.conn)
         return callback(null, true)
@@ -400,7 +417,7 @@ function WPubsubServer(opt = {}) {
         return callback(err, false)
     }
 
-    //protectDedupe, 緩解aedes之派發去重缺陷(規則帳本R-BROKER-05; 2.1.0之lib/client.js dedupe仍在):
+    //protectDedupe, 緩解aedes之派發去重缺陷(規則帳本R-BROKER-05; 2.2.1之lib/client.js dedupe仍在):
     //aedes以「已派發之最高brokerCounter」去重, 但brokerCounter於broker.publish起點指派, 其後才經持久化寫入(非同步)派發, 且QoS1之PUBACK先於發布;
     //同一發布者連續發布時, 前一則之寫入較慢而被後一則超車, 派發時其計數較小而被視為重複, 靜默丟棄(遺失).
     //改為以「已派發之計數集合」精確去重: 只丟棄真正重複者(同一訊息經重疊訂閱多次派發), 不丟棄計數較小而尚未派發者;
@@ -415,57 +432,44 @@ function WPubsubServer(opt = {}) {
         wsProtected.add(client)
 
         let kpSeen = Object.create(null) //brokerId -> { max, set }
-        let inner = false //deliverQoS於訊息降為QoS0時會同步再呼叫deliver0, 同一訊息不重複判定
 
-        let wrap = (name) => {
-            let orig = client[name]
-            if (typeof orig !== 'function') {
-                return
+        //訂閱之派發一律經deliverQoS(降為QoS 0者由其內部轉deliver0, 沿用此處所調整之水位)
+        let deliverQoS = client.deliverQoS
+        client.deliverQoS = (packet, cb) => {
+
+            //無brokerId者(如保留訊息)aedes不去重
+            let brokerId = packet && packet.brokerId
+            if (!brokerId) {
+                return deliverQoS(packet, cb)
             }
-            client[name] = (packet, cb) => {
 
-                //無brokerId者(如保留訊息)aedes不去重; 內部再呼叫者已判定過
-                let brokerId = packet && packet.brokerId
-                if (!brokerId || inner) {
-                    return orig(packet, cb)
+            //seen
+            let counter = packet.brokerCounter
+            let st = kpSeen[brokerId]
+            if (!st) {
+                st = { max: 0, set: new Set() }
+                kpSeen[brokerId] = st
+            }
+            let dup = st.set.has(counter)
+            if (!dup) {
+                st.set.add(counter)
+                if (counter > st.max) {
+                    st.max = counter
                 }
-
-                //seen
-                let counter = packet.brokerCounter
-                let st = kpSeen[brokerId]
-                if (!st) {
-                    st = { max: 0, set: new Set() }
-                    kpSeen[brokerId] = st
-                }
-                let dup = st.set.has(counter)
-                if (!dup) {
-                    st.set.add(counter)
-                    if (counter > st.max) {
-                        st.max = counter
-                    }
-                    if (st.set.size > dedupeWindow * 2) {
-                        for (let c of st.set) {
-                            if (c <= st.max - dedupeWindow) {
-                                st.set.delete(c)
-                            }
+                if (st.set.size > dedupeWindow * 2) {
+                    for (let c of st.set) {
+                        if (c <= st.max - dedupeWindow) {
+                            st.set.delete(c)
                         }
                     }
                 }
-
-                //調整aedes內建之最高水位, 使其放行未派發者(水位設為counter-1)並丟棄真正重複者(水位設為counter), 其餘處置(含清理持久化之佇列)仍由aedes執行
-                client.duplicates[brokerId] = dup ? counter : counter - 1
-
-                inner = true
-                try {
-                    return orig(packet, cb)
-                }
-                finally {
-                    inner = false
-                }
             }
+
+            //調整aedes內建之最高水位, 使其放行未派發者(水位設為counter-1)並丟棄真正重複者(水位設為counter), 其餘處置仍由aedes執行
+            client.duplicates[brokerId] = dup ? counter : counter - 1
+
+            return deliverQoS(packet, cb)
         }
-        wrap('deliverQoS')
-        wrap('deliver0')
     }
 
     //preConnect
@@ -474,6 +478,7 @@ function WPubsubServer(opt = {}) {
         //CONNECT已收齊, 於驗證完成前不再讀取(驗證通過後由aedes續讀): 不等CONNACK即接著送訊息之用戶端, 其後之資料不得計入通過驗證前之上限;
         //aedes自身於開始驗證時才停讀, 解出CONNECT至該時之間仍會讀入
         client.pause()
+        takeBadWill(client, packet)
         //MQTT 5: 本broker只提供MQTT 3.1.1(與3.1); aedes 2.x起接受v5, 而持久化層不保留v5之屬性, 本套件之用戶端亦只用3.1.1.
         //aedes於preConnect拒絕即不回CONNACK地斷線, 於authenticate拒絕只得Not authorized(135); 改寫版本號使aedes以
         //「不支援之協定版本」(CONNACK returnCode 1, 與aedes 1.x相同)拒絕之

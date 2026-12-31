@@ -17,7 +17,7 @@
 | 入口 | 鍵 | 讀法 | 無效時 | 判定 |
 |---|---|---|---|---|
 | server | `tokens` | `rd.strict`＋`copyTokens` | 拒絕建構 | 安全相關(已套) |
-| server | `storage` | `rd.strict`,非空字串 | 拒絕建構 | 寫入目標(已套) |
+| server | `storage` | `rd.strict`,非空字串;檢測後轉為絕對路徑(R-ARCH-06) | 拒絕建構 | 寫入目標(已套) |
 | server | `port` | `rd.strictInt` `use:'port'` | 拒絕建構 | 決定服務開在何處(主控 2026-12-04 裁示,K3 例外;已套) |
 | server | `maxSubscriptions` | `rd.strictInt`,`min: 0`,預設 1000(可為數字字串) | 拒絕建構(`invalid opt.maxSubscriptions: must be a non-negative integer`);未給／`undefined`／`null` 取 1000,`0` 不限 | 已套(2026-12-17 ps1280,R-BROKER-06):安全相關(GHSA-7rcr-g932-x8pv),改預設或靜默改不限即失去防護 |
 | server | `maxMessageBytes` | `rd.strictInt`,`min: 1`、`max: 2147483647`,預設 104857600(可為數字字串) | 拒絕建構(`invalid opt.maxMessageBytes: must be an integer from 1 to 2147483647`);未給／`undefined`／`null` 取預設,無「不限」 | 已套(2026-12-24,R-BROKER-11):安全相關,靜默改預設會使使用端以為較小之上限已生效 |

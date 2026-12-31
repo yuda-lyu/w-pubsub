@@ -122,11 +122,34 @@ async function openRaw(port, ms = 15000) {
 }
 
 
+//splitPackets, 將連續之位元組依固定標頭切為完整之封包, 回傳{ packets, rest(末段未完成者) }
+function splitPackets(buf) {
+    let packets = []
+    while (buf.length >= 2) {
+        let n = 0
+        let i = 1
+        let done = false
+        for (let mul = 1; i < buf.length && i <= 4 && !done; i++, mul *= 128) {
+            n += (buf[i] & 127) * mul
+            done = buf[i] < 128
+        }
+        if (!done || buf.length < i + n) {
+            break
+        }
+        packets.push(buf.subarray(0, i + n))
+        buf = buf.subarray(i + n)
+    }
+    return { packets, rest: buf }
+}
+
+
 export {
     encPacket,
     encRemLen,
+    encField,
     encConnect,
     encPublish1,
     encPublish1Size,
+    splitPackets,
     openRaw
 }

@@ -160,4 +160,54 @@ describe('api-retained-error', function() {
         }
     })
 
+    it('T-RET-06 訂閱多個重疊之過濾式者, 保留訊息於訂閱時對每個相符之過濾式各送一次(同一次訂閱或分次訂閱皆同), 其後之一般發布只送一次', async function() {
+        let srv = await startServer({ port, host, storage: `${dir}/overlap`, tokens: [token] })
+        let conns = []
+        try {
+            let open = async(clientId) => {
+                let c = await guardPm(new Promise((resolve, reject) => {
+                    let c = mqtt.connect(`mqtt://${host}:${port}`, { clientId, username: token, reconnectPeriod: 0 })
+                    conns.push(c)
+                    c.once('connect', () => resolve(c))
+                    c.once('error', reject)
+                }), 15000, `${clientId}連線`)
+                let got = []
+                let waits = []
+                c.on('message', (topic, payload, packet) => {
+                    got.push([payload.toString(), packet.retain, packet.qos])
+                    waits.splice(0).forEach((f) => f())
+                })
+                //收到內容為v之訊息為止
+                let until = async(v) => {
+                    while (!got.some(([p]) => p === v)) {
+                        await guardPm(new Promise((resolve) => waits.push(resolve)), 15000, `${clientId}收到${v}`)
+                    }
+                }
+                return { c, got, until }
+            }
+            let pub = await open('ret-ov-pub')
+            await pub.c.publishAsync('k/x', 'kept', { qos: 1, retain: true })
+            let once = await open('ret-ov-once')
+            let each = await open('ret-ov-each')
+            await once.c.subscribeAsync({ 'k/#': { qos: 2 }, 'k/+': { qos: 1 }, 'k/x': { qos: 2 }, 'end': { qos: 1 } })
+            for (let topic of ['k/#', 'k/+', 'k/x', 'end']) {
+                await each.c.subscribeAsync(topic, { qos: 2 })
+            }
+            await pub.c.publishAsync('k/x', 'live', { qos: 1 })
+            await pub.c.publishAsync('end', 'end', { qos: 1 })
+            for (let [name, { got, until }] of Object.entries({ 同一次訂閱: once, 分次訂閱: each })) {
+                await until('end')
+                assert.deepStrictEqual(got.filter(([v]) => v === 'kept'), Array(3).fill(['kept', true, 1]), name)
+                assert.deepStrictEqual(got.filter(([v]) => v !== 'kept'), [['live', false, 1], ['end', false, 1]], name)
+            }
+            assert.deepStrictEqual(srv.errors, [])
+        }
+        finally {
+            for (let c of conns) {
+                await c.endAsync(true)
+            }
+            await srv.wps.clear()
+        }
+    })
+
 })

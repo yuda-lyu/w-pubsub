@@ -409,6 +409,7 @@ describe('api-session', function() {
             let pConn = waitEvent(C, 'connect', { ms: 30000, desc: 'C之重連' })
             await dropConn(C, 's7-C')
             await capP.get().cleanSubscriptions({ id: 's7-C' })
+            await capP.get().cleanIncoming({ id: 's7-C' }) //QoS 2之收件紀錄亦屬session: 斷線早於PUBREL送達者留有紀錄, broker據以回報有session
             assert.strict.deepStrictEqual(await capP.subsOf('s7-C'), [], '前提: broker已無C之持久訂閱')
 
             //提供者回覆(C之session已不存在, 回應遺失)

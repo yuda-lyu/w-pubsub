@@ -15,7 +15,7 @@ import {
     startClientConnected
 } from './tools/pubsubTestHelper.mjs'
 import { getFreePort } from './tools/childCommon.mjs'
-import { encPacket, encRemLen, encConnect, encPublish1, encPublish1Size, openRaw } from './tools/mqttRaw.mjs'
+import { encPacket, encRemLen, encField, encConnect, encPublish1, encPublish1Size, splitPackets, openRaw } from './tools/mqttRaw.mjs'
 
 
 //整合測試(本機起broker與client, 不連外): 未設驗證之啟動提示、未宣告之選項鍵、單一封包大小上限與通過驗證前之收取量上限
@@ -537,6 +537,103 @@ describe('api-server-limits', function() {
         assert.deepStrictEqual((await c2.waitBytes(8)).subarray(4), Buffer.from([0x40, 2, 0, 9]))
         c2.write(Buffer.from([0xe0, 0]))
         await c2.waitClose()
+    })
+
+    //encSubscribe1, 單一過濾式、QoS 1之SUBSCRIBE; encBatch, 不等CONNACK而與CONNECT同一次送出者: 訂閱自己之主題後發布n則QoS 1(識別碼1~n)
+    let encSubscribe1 = (id, filter) => encPacket(0x82, Buffer.concat([Buffer.from([id >> 8, id & 255]), encField(filter), Buffer.from([1])]))
+    let encBatch = (clientId, n, opt = {}) => Buffer.concat([
+        encConnect({ clientId, username: token, ...opt }),
+        encSubscribe1(60000, `${clientId}/#`),
+        ...Array.from({ length: n }, (_, i) => encPublish1(`${clientId}/x`, i + 1, `m${i + 1}`)),
+    ])
+    let idsOf = (packets, first) => packets.filter((b) => b[0] === first).map((b) => b.readUInt16BE(2))
+
+    it('T-PREAUTH-06: 不等CONNACK即接著送出之訂閱與40則發布, 通過驗證後依送出之順序全部執行: 先回CONNACK, 其後為SUBACK與各則之PUBACK, 自己之訂閱依序收到各則', async function() {
+        let srv = await newServer({ tokens: [token] })
+        let c = await openTcp(srv.port)
+        c.write(encBatch('lim-order', 40))
+        let get = () => splitPackets(c.bytes()).packets
+        await until(() => idsOf(get(), 0x40).length === 40 && get().filter((b) => b[0] === 0x32).length === 40, '收齊40則PUBACK與訊息')
+        let packets = get()
+        assert.ok(packets[0].equals(connackOk), '首個封包為CONNACK')
+        let ids = Array.from({ length: 40 }, (_, i) => i + 1)
+        assert.deepStrictEqual(idsOf(packets, 0x90), [60000])
+        assert.deepStrictEqual(idsOf(packets, 0x40), ids)
+        let n = Buffer.byteLength('lim-order/x') + 2
+        assert.deepStrictEqual(packets.filter((b) => b[0] === 0x32).map((b) => b.subarray(2 + n + 2).toString()), ids.map((i) => `m${i}`))
+        assert.strictEqual(packets.length, 1 + 1 + 40 + 40)
+        let nPub = () => srv.events.filter((e) => e.type === 'publish').length
+        await until(() => nPub() >= 40, '40則之publish事件') //該事件於送達訂閱者之後才派發
+        assert.strictEqual(nPub(), 40)
+        assert.deepStrictEqual(srv.errors, [])
+    })
+
+    for (let [name, opt, code] of [
+        ['token錯誤', { username: 'wrong' }, 4],
+        ['未帶token', { username: undefined }, 4],
+        ['遺囑未獲授權', { will: { topic: '$SYS/x', payload: 'w' } }, 5],
+        ['遺囑主題無效', { will: { topic: '#', payload: 'w' } }, 5],
+    ]) {
+        it(`T-PREAUTH-07[${name}]: 被拒絕之連線於同一次送出之訂閱與發布一則都不執行, 只回CONNACK returnCode ${code}`, async function() {
+            let srv = await newServer({ tokens: [token] })
+            let cap = []
+            srv.broker.mq.on('lim-deny/x', (packet, cb) => {
+                cap.push(packet.topic)
+                cb()
+            })
+            let c = await openTcp(srv.port)
+            c.write(encBatch('lim-deny', 40, opt))
+            await c.waitClose()
+            assert.deepStrictEqual([...c.bytes()], [0x20, 2, 0, code])
+
+            //屏障: 其後之連線照常發布並由上列監聽收到
+            let ok = await openTcp(srv.port)
+            ok.write(Buffer.concat([encConnect({ clientId: 'lim-fence', username: token }), encPublish1('lim-deny/x', 1, 'fence')]))
+            await ok.waitBytes(8)
+            await until(() => srv.events.some((e) => e.type === 'publish'), '屏障之publish事件')
+            assert.strictEqual(cap.length, 1)
+            assert.deepStrictEqual(srv.events.filter((e) => e.type !== 'client-out').map((e) => [e.type, e.clientId]), [['client-in', 'lim-fence'], ['publish', 'lim-fence']])
+            assert.deepStrictEqual(await srv.broker.persistence.subscriptionsByClient({ id: 'lim-deny' }), [])
+        })
+    }
+
+    it('T-PREAUTH-08: 與CONNECT同一次送達之其後封包至多42則: 恰42則者全部執行, 43則者不回CONNACK即中斷且一則都不執行', async function() {
+        let srv = await newServer({ tokens: [token] })
+        let ok = await openTcp(srv.port)
+        ok.write(encBatch('lim-q42', 41)) //另有1則SUBSCRIBE
+        await until(() => idsOf(splitPackets(ok.bytes()).packets, 0x40).length === 41, '收齊41則PUBACK')
+        assert.strictEqual(ok.isClosed(), false)
+
+        let bad = await openTcp(srv.port)
+        bad.write(encBatch('lim-q43', 42))
+        await bad.waitClose()
+        assert.strictEqual(bad.bytes().length, 0)
+        assert.deepStrictEqual(srv.events.filter((e) => e.clientId === 'lim-q43'), [])
+        await until(() => srv.events.filter((e) => e.type === 'publish').length >= 41, '41則之publish事件')
+        assert.strictEqual(srv.events.filter((e) => e.type === 'publish').length, 41)
+    })
+
+    it('T-PREAUTH-09: 驗證進行中不再讀取: 其間送來之2,000,000位元組至多取入傳輸層之緩衝(遠低於通過驗證前之上限), 通過後照常處理', async function() {
+        let srv = await newServer({ tokens: [token] })
+        let st = watchConns(srv.broker)
+        let authenticate = srv.broker.authenticate
+        let go = null
+        srv.broker.authenticate = function(...args) {
+            go = () => authenticate.apply(this, args)
+        }
+        let c = await openTcp(srv.port)
+        c.write(encConnect({ clientId: 'lim-hold', username: token }))
+        await until(() => go !== null, '開始驗證')
+        c.write(encPublish1('l/hold', 9, Buffer.alloc(2000000, 'z')))
+        let conn = st.conns[0]
+        await until(() => conn.readableLength >= conn.readableHighWaterMark, '緩衝填滿')
+        for (let i = 0; i < 200; i++) { //其後仍不再增加
+            await new Promise((resolve) => setImmediate(resolve))
+        }
+        assert.ok(conn.bytesRead < 262144, `驗證期間已讀入${conn.bytesRead}位元組`)
+        assert.strictEqual(c.isClosed(), false)
+        go()
+        assert.deepStrictEqual(await c.waitBytes(8), Buffer.concat([connackOk, Buffer.from([0x40, 2, 0, 9])]))
     })
 
     it('T-PREAUTH-03: 以錯誤token連線者照舊回returnCode 4並關閉(行為保持)', async function() {

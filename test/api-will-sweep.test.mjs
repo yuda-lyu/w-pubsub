@@ -6,10 +6,11 @@ import { fileURLToPath } from 'url'
 import mqtt from 'mqtt'
 import { Aedes } from 'aedes'
 import { startServer, captureBroker, getTmpDir, cleanDir, guardPm, waitEvent } from './tools/pubsubTestHelper.mjs'
+import { encPacket, encField, encConnect, encPublish1, openRaw } from './tools/mqttRaw.mjs'
 
 
 //整合測試(本機起broker與client, 不連外): 發不出之遺囑(授權必拒、主題非合法主題名、超過層數)於清理端移除並回報、於CONNECT端拒絕, 對應規則帳本R-BROKER-10
-//案號T-SWEEP-01~10
+//案號T-SWEEP-01~12
 //
 //01~03、07、08於子行程(test/tools/childSweep.mjs, 不掛unhandledRejection處理器)執行: 修前遺囑清理之拒絕成unhandledRejection使行程結束(離開碼1), 父行程以離開碼與RESULT行斷言
 const CHILD = path.join(path.dirname(fileURLToPath(import.meta.url)), 'tools', 'childSweep.mjs')
@@ -120,17 +121,19 @@ describe('api-will-sweep', function() {
         return { c, code }
     }
 
-    //rawConnect, 手工組帶遺囑之CONNECT封包(mqtt.js拒絕產生空字串之遺囑主題), level為協定版本(4即MQTT 3.1.1, 3即3.1), 回傳{ code }, code為CONNACK之returnCode
+    //rawConnect, 手工組帶遺囑之CONNECT封包(mqtt.js拒絕產生空字串之遺囑主題), level為協定版本(5即MQTT 5, 4即MQTT 3.1.1, 3即3.1), username為null者不帶該欄, 回傳{ code }, code為CONNACK之returnCode
     let socks = []
-    let rawConnect = (clientId, willTopic, level = 4) => {
+    let rawConnect = (clientId, willTopic, level = 4, username = token) => {
         let str = (s) => {
             let b = Buffer.from(s, 'utf8')
             let n = Buffer.alloc(2)
             n.writeUInt16BE(b.length)
             return Buffer.concat([n, b])
         }
-        //連線旗標0x8e: 使用者名稱、遺囑QoS 1、遺囑、clean; keepalive 60秒
-        let body = Buffer.concat([str(level === 3 ? 'MQIsdp' : 'MQTT'), Buffer.from([level, 0x8e, 0, 60]), str(clientId), str(willTopic), str('bye'), str(token)])
+        //連線旗標0x8e: 使用者名稱、遺囑QoS 1、遺囑、clean(0x0e則不帶使用者名稱); keepalive 60秒
+        let noProps = Buffer.alloc(level === 5 ? 1 : 0) //MQTT 5之屬性長度0(連線與遺囑各一)
+        let flags = username === null ? 0x0e : 0x8e
+        let body = Buffer.concat([str(level === 3 ? 'MQIsdp' : 'MQTT'), Buffer.from([level, flags, 0, 60]), noProps, str(clientId), noProps, str(willTopic), str('bye'), ...(username === null ? [] : [str(username)])])
         let len = []
         let n = body.length
         do {
@@ -313,6 +316,64 @@ describe('api-will-sweep', function() {
             assert.deepStrictEqual(brokerErrors(srv), [refusedDeep, refusedDeep])
             assert.strictEqual((await tryConnect('c-edge', will(Array(100).fill('e').join('/')))).code, 0)
             assert.deepStrictEqual(brokerErrors(srv), [refusedDeep, refusedDeep])
+        })
+    })
+
+    let deepTopic = Array(101).fill('d').join('/')
+
+    it('T-SWEEP-11 遺囑主題不合者之判定順序: 未帶token或token錯誤者先得returnCode 4, MQTT 5者先得returnCode 1, 皆不以broker-error回報、不寫入紀錄', async function() {
+        await withServer('connect-order', async(srv, broker) => {
+            for (let [i, topic] of ['', '#', deepTopic].entries()) {
+                assert.strictEqual((await rawConnect(`o-none${i}`, topic, 4, null)).code, 4, `未帶token, 第${i}項`)
+                assert.strictEqual((await rawConnect(`o-wrong${i}`, topic, 4, 'wrong')).code, 4, `token錯誤, 第${i}項`)
+                assert.strictEqual((await rawConnect(`o-v5${i}`, topic, 5)).code, 1, `MQTT 5, 第${i}項`)
+                for (let id of [`o-none${i}`, `o-wrong${i}`, `o-v5${i}`]) {
+                    assert.strictEqual(await broker.persistence.getWill({ id }), undefined, id)
+                }
+            }
+            assert.deepStrictEqual(brokerErrors(srv), [])
+            assert.deepStrictEqual(srv.events.filter((e) => e.type === 'client-in'), [])
+        })
+    })
+
+    it('T-SWEEP-12 因遺囑主題不合而被拒絕之連線: 其遺囑不發布, 同一次送出之訂閱與發布皆不執行; 同clientId之既有連線與其遺囑不受影響', async function() {
+        await withServer('connect-refused', async(srv, broker) => {
+            let received = []
+            let { c: sub } = await tryConnect('r-sub')
+            sub.on('message', (topic, payload) => received.push(`${topic}=${payload.toString()}`))
+            await sub.subscribeAsync('#', { qos: 1 })
+
+            //同clientId之既有連線, 帶合法之遺囑
+            let live = await openRaw(port)
+            socks.push(live.sock)
+            live.write(encConnect({ clientId: 'r-same', username: token, will: { topic: 'r/live', payload: 'bye-live' } }))
+            assert.deepStrictEqual([...await live.waitBytes(4)], [0x20, 2, 0, 0])
+            assert.strictEqual((await broker.persistence.getWill({ id: 'r-same' })).topic, 'r/live')
+
+            for (let topic of ['', '#', 'a/+/b', deepTopic]) {
+                let r = await openRaw(port)
+                socks.push(r.sock)
+                r.write(Buffer.concat([
+                    encConnect({ clientId: 'r-same', username: token, will: { topic, payload: 'bye-bad' } }),
+                    encPacket(0x82, Buffer.concat([Buffer.from([0, 1]), encField('r/stolen'), Buffer.from([1])])), //SUBSCRIBE
+                    encPublish1('r/after', 2, 'after'),
+                ]))
+                await r.waitClose()
+                assert.deepStrictEqual([...r.bytes()], [0x20, 2, 0, 5], '只回CONNACK returnCode 5, 無SUBACK與PUBACK')
+            }
+            assert.deepStrictEqual(brokerErrors(srv), [refusedName, refusedName, refusedName, refusedDeep])
+            assert.strictEqual(live.isClosed(), false, '既有連線不因被拒絕者而中斷')
+            assert.strictEqual((await broker.persistence.getWill({ id: 'r-same' })).topic, 'r/live')
+
+            //既有連線異常中斷, 其遺囑照常發布; 以其為屏障, 之前不得有被拒絕者之任何訊息
+            live.sock.destroy()
+            await waitEvent(sub, 'message', { ms: 15000, desc: '既有連線之遺囑' })
+            await sub.publishAsync('r/fence', 'fence', { qos: 1 })
+            if (!received.includes('r/fence=fence')) {
+                await waitEvent(sub, 'message', { pred: (topic) => topic === 'r/fence', ms: 15000 })
+            }
+            assert.deepStrictEqual(received, ['r/live=bye-live', 'r/fence=fence'])
+            assert.deepStrictEqual(srv.events.filter((e) => e.type === 'subscribe').map((e) => e.clientId), ['r-sub'])
         })
     })
 

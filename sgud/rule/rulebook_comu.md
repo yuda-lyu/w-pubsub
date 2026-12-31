@@ -72,7 +72,7 @@
   2. 交給 mqtt.js 前之最後判定只有 `deliver` 一處:等待上線(`waitOnlineJob`:喚醒後又已離線者續等,已了結者不等) → 判 `bCleared` → 判 `job.done` → `client.publish`,判定與交出之間沒有 `await`.故交出時必為上線,不會由 mqtt.js 之暫存代為等待上線.
   3. 已交出而未獲確認者記於 `sHeld`.重連之 CONNACK 為接受(`returnCode` 0)而 `sessionPresent` 為 `false` 時,先了結斷線前已送出者(R-SESS-01),再逐一 `client.removeOutgoingMessage(mid)`,不重送.`mid` 以 `client.publish` 之 `cbStorePut`(配置識別碼並存入暫存當下同步呼叫)取得.處置須在 mqtt.js 之 `packetreceive` 事件:mqtt.js 於該事件之後才重送暫存,全部重送並獲確認後才派發 `connect`.
   4. 一般 `publish` 與提供者之回應不在 `sHeld` 內,照常由 mqtt.js 重送.
-  5. broker 保留 session 者**不移除**:broker 可能已記下該 QoS 2 識別碼,移除後該識別碼用於另一則時會被視為重複而不送達(aedes 2.1.0 實測:2 則只送達 1 則;無 session 者與不移除者皆 2 則).故此時逾時之請求仍會送達並執行一次;README 與 JSDoc 寫明「拒絕不代表沒有執行」.
+  5. broker 保留 session 者**不移除**:broker 可能已記下該 QoS 2 識別碼,移除後該識別碼用於另一則時會被視為重複而不送達(aedes 2.1.0 與 2.2.1 皆實測:2 則只送達 1 則;無 session 者與不移除者皆 2 則).故此時逾時之請求仍會送達並執行一次;README 與 JSDoc 寫明「拒絕不代表沒有執行」.
 - 時序(請求所處階段 × 重連後有無 session × 了結原因;欄為伺服器端收到該請求之次數,`前` 為斷線前已收到者):
 
 | 斷線時之階段 | 無 session:等待中 | 無 session:逾時 | 有 session:等待中 | 有 session:逾時 | `clear()` |

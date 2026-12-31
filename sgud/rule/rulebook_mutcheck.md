@@ -164,3 +164,27 @@
 | `inner` 之初值 `waitOnline`、`errMsgSize`、`deliver`(3 項) | 移除 | 建構函數內同步賦值,賦值前沒有讀取 |
 | `inner` 之初值 `onSessionNone`、`onMessage`(2 項) | 移除 | 只以真假判斷讀取 |
 | `end()` 對已了結者之 `return false` | → `true` | `settle` 續行者只再落定一次已定案之 promise;`bTimeout = end()` 於計時器到期時請求必未了結 |
+
+#### 2027-01-01(ps1583,aedes 2.2.1、`storage` 定案、訂閱索引之補正,相對提交 `4a55eed` 之改動行)
+
+- 指令:`mutcheck.mjs <套件根> --files <該檔> --test-timeout <毫秒> --test-files <測試檔>`,分兩檔各跑一次而未抽樣.`src/guardSubs.mjs`:`unit-guard-subs`,8000,加 `--inproc`.`src/WPubsubServer.mjs`:`api-will-sweep`、`api-server-storage`、`api-server-limits`、`api-broker-order`、`api-sub-limit`,15000,加 `--bail`,並預載[未給位址之監聽一律改為 `127.0.0.1`]之守門(`api-opt` 之 T-HOST-01 於該守門下必紅,故該檔只於重跑時以 `--grep` 併入).
+- `src/guardSubs.mjs` 定稿(加 `--max 400`,未抽樣):`killed 256/258 survived 2 timeout 0 invalid 0 base-reds 0`.存活 2 項皆等價:`{ topics, touched: null }` 之 `touched: null` 刪去、清空時交給 `write` 之 `null` → `undefined`,兩者之讀取皆只判真假或用 `?.`.
+- 定稿之首次為 `killed 196/200 survived 3 timeout 1`(258 抽 200),補寫入未完成期間之讀取(T-GSUB-08)與載入(T-GSUB-10);逾時者為 20 萬個用戶端之案(T-GSUB-04)於變異下互相排隊而耗盡記憶體,改為分批後由 T-GSUB-07、09 判殺.
+- 其前一版 `killed 175/175 survived 0` 而仍有回歸(訂閱晚生效,見 R-BROKER-14):變異檢查只驗既有測試所及之行為,全殺不代表無回歸,改了資料路徑者先跑全套.
+- 最早一版為 `killed 138/156 survived 18`,處置:
+  - 14 項為[索引不留用過之主題與用戶端]未驗(空節點之移除、`own` 之刪除):補 T-GSUB-06.
+  - 1 項(已接手者又讀一次資料庫)只影響讀取次數:補 T-GSUB-08.
+  - 1 項(等待後再查是否已接手)引出缺陷:同一用戶端之取消與新增同時進行時,已取消之訂閱被放回索引.補 T-GSUB-07;定稿改為索引於呼叫當下更新,只有涉及同一過濾式之寫入才排隊.
+  - 2 項(取消前先接手)為多餘之碼(原索引之移除只及於所給之過濾式),移除.
+- 於首跑前依變異清單推得[去重集合不修剪]只使記憶體增加而無案可驗,先於 05e 補集合內容之斷言:不修剪、門檻 2 → 3 倍、`<=` → `<` 三種改法皆轉紅.
+- `src/WPubsubServer.mjs`:`killed 61/71 survived 10 timeout 0 invalid 0 base-reds 0 lingered 1`.存活 10 項:
+  - 補案 4 項,皆為既有案所涵蓋而未在所選測試檔內,以該檔重跑轉被殺:`storage` 之檢測說明 `'a non-empty string'` → `undefined`(`api-opt` R-OPT-02a);`protectDedupe` 對沒有 `brokerId` 之訊息(保留訊息)不呼叫原函數、少給引數共 3 項(`api-retained-error` T-RET-05、06).
+  - 等價 6 項:
+
+| 站點 | 變異 | 等價之理由 |
+|---|---|---|
+| `acceptConnect` | `callback(err, false)` 之 `err` → `undefined` | aedes `negate` 於未通過而無錯誤時同以 returnCode 5 拒絕,其自建之錯誤只交給 `done`;被拒之連線沒有 `client` 事件,兩者之差不外顯 |
+| `acceptConnect` | `callback(err, false)` 之 `false` → `undefined` | aedes 判 `!err && successful`,`err` 必有值而不讀第二個引數 |
+| `protectDedupe` | 各來源最大計數之初值 0 → 1、-1(2 項) | aedes 之計數自 1 起(`++broker.counter`),第一筆之後最大值皆等於該計數 |
+| `protectDedupe` | 更新最大計數之 `>` → `>=` | 相等時為同值賦值 |
+| `protectDedupe` | 水位設為 `counter - 1` → `counter - 2` | aedes 之條件為[水位 < 計數],兩者皆成立,隨即把水位設為該計數 |

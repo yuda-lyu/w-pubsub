@@ -13,7 +13,27 @@
 - 不做(主控裁示):不清理既有 storage 內之舊 session(R8a;README 建議升版時清空 storage);指定 clientId 而永不回來之死 session(R7a,state〈已知缺口〉).
 - 盤點:Grep `clean: bAutoId` 於 `src/WPubsubClient.mjs`(須 1);Grep `inner\.onSessionNone\(`(須 1,在 `packetreceive` 監聽內);Grep `job\.mid !== null` 於 `src/WPubsubClientComu.mjs`(須 1);Grep `online = false` 於 `src/WPubsubClient.mjs`(須 4:宣告,與 `offline`、`close`、`end` 監聽之派發之前);Grep `settle\(false, 'connection lost'\)` 於 `src/WPubsubClientComu.mjs`(須 1).
 - 站點:`src/WPubsubClient.mjs`(`clientId` 之讀取與 `clean`、`packetreceive`)、`src/WPubsubClientComu.mjs`(`waits`、`inner.onSessionNone`).
-- 測試:`test/api-session.test.mjs`(埠 8777;以 `captureBroker` 讀 broker 之 client 與持久化之訂閱、`capturePersistence` 數排隊)T-SESS-01(未給者 `clean`、結束後不留訂閱;對照有給者保留)、02(未給之呼叫端結束後不被排入他人之請求與回應)、03(有給之呼叫端結束後只留收件 topic 之訂閱、不隨他人流量成長)、04(未給者短暫斷線期間之訊息不補收)、05(無 session 之重連使斷線前之等待者 reject `'connection lost'`,`timeout:0` 亦然;斷線期間發出者照常;對照有給者補收而不 reject)、07(有給 clientId 而 broker 已無其 session〔斷線期間移除其持久訂閱,重連之 connack `sessionPresent` 為 `false`〕:斷線前之等待者亦 reject `'connection lost'`,其後調用照常;殺「以有無給 clientId 推論」之變異)、08(未給 clientId 之提供者以 clean session 連線,結束後不留請求 topic 之持久訂閱、不被排入他人之請求;對照有給者保留).07、08 為 2026-12-11 外審補案;06 見 R-COMU-08.`test/api-comu-settled.test.mjs` T-SET-01(`gap` 階段)、06、11(已送出〔已獲確認與未獲確認〕者拒絕,未送出者續等並恰送出一次;未給與有給 `clientId` 各一案).
+- 測試:`test/api-session.test.mjs`(埠 8777;以 `captureBroker` 讀 broker 之 client 與持久化之訂閱、`capturePersistence` 數排隊)T-SESS-01(未給者 `clean`、結束後不留訂閱;對照有給者保留)、02(未給之呼叫端結束後不被排入他人之請求與回應)、03(有給之呼叫端結束後只留收件 topic 之訂閱、不隨他人流量成長)、04(未給者短暫斷線期間之訊息不補收)、05(無 session 之重連使斷線前之等待者 reject `'connection lost'`,`timeout:0` 亦然;斷線期間發出者照常;對照有給者補收而不 reject)、07(有給 clientId 而 broker 已無其 session〔斷線期間移除其持久訂閱與 QoS 2 收件紀錄,重連之 connack `sessionPresent` 為 `false`〕:斷線前之等待者亦 reject `'connection lost'`,其後調用照常;殺「以有無給 clientId 推論」之變異)、08(未給 clientId 之提供者以 clean session 連線,結束後不留請求 topic 之持久訂閱、不被排入他人之請求;對照有給者保留).07、08 為 2026-12-11 外審補案;06 見 R-COMU-08.`test/api-comu-settled.test.mjs` T-SET-01(`gap` 階段)、06、11(已送出〔已獲確認與未獲確認〕者拒絕,未送出者續等並恰送出一次;未給與有給 `clientId` 各一案).
+
+### R-SESS-02 QoS 2 之往返中斷後重連:有給 `clientId` 者恰處理一次,其後之收發不受阻(2027-01-01 新增,ps1583)
+
+- 規則:往返於 PUBREC、PUBCOMP 之前後任一處中斷,重連後之處理次數如下;其後之發布與收訊照常,伺服端不留未完成之往返.
+
+| 用戶端於該往返之身分 | `clientId` | PUBREC 前 | PUBREC 後 | PUBCOMP 前 | PUBCOMP 後 |
+|---|---|---|---|---|---|
+| `WPubsubClient` 發布 | 有給 | 1 | 1 | 1 | 1 |
+| `WPubsubClient` 發布 | 未給 | 2 | 1 | 1 | 1 |
+| `WPubsubClient` 收訊(含 `handleMessage`,須搭配 `clientId`) | 有給 | 1 | 1 | 1 | 1 |
+| `WPubsubClient` 收訊 | 未給 | 0 | 0 | 1 | 1 |
+| `WPubsubClientComu` 提供者收請求 | 有給 | 1 | 1 | 1 | 1 |
+| `WPubsubClientComu` 提供者收請求 | 未給 | 0(呼叫端逾時) | 0(呼叫端逾時) | 1 | 1 |
+| `WPubsubClientComu` 呼叫端收回應 | 有給 | 結果送達 | 結果送達 | 結果送達 | 結果送達 |
+| `WPubsubClientComu` 呼叫端收回應 | 未給 | `'connection lost'` | `'connection lost'` | 結果送達 | 結果送達 |
+
+- 未給 `clientId` 者為 clean session,伺服端於重連後不記得未完成之往返:自己發布而未得 PUBREC 者由 mqtt.js 於新 session 重送,成為另一則(2 次;README 已載);自己收訊而未完成者不補收(R-SESS-01).
+- `sessionPresent` 之判準(與 R-SESS-01 之關係):aedes 2.2.0 起,有給 `clientId` 而沒有任何訂閱、但有未完成之 QoS 2 往返(已收 PUBLISH、未收 PUBREL)者,重連之 CONNACK 之 `sessionPresent` 為 `true`(之前為 `false`).**R-SESS-01 之判準仍成立**:服務調用之請求必於收件 topic 之訂閱成立後才送出(R-COMU-08),故「有已送出之請求」者必有訂閱,`sessionPresent` 本即為 `true`;只有未完成往返而無訂閱者,是 broker 確實記得該 session 之一部分,其重送之訊息不會執行第二次.未給 `clientId` 者恆為 `false`.
+- 限制(README 已載):固定 `clientId` 之用戶端行程於往返中結束而不再完成者,該則仍計入 `maxInflightInbound`(aedes 預設 1000,本套件未改);累計至 1000 後該 `clientId` 之 QoS 2 發布被拒而斷線(`client-error: maxInflightInbound exceeded: …`),以 clean session 連線一次或重新啟動伺服端解除(2027-01-01 實測;2.1.0 每次連線重新計算).同一 `clientId` 之新行程沿用未完成者之封包識別碼時,該則會被視為重複(MQTT 協定之固有限制).
+- 測試:`test/api-qos2-resume.test.mjs` T-QOS2-01(上表各格,另斷言重連之 `sessionPresent` 與其後兩則之收發)、02(無其他錯誤事件、伺服端無殘留之往返);呼叫端送出請求之往返見 `test/api-comu-settled.test.mjs` T-SET-01(階段 `pubrec-lost`、`pubrel-lost`、`pubcomp-lost`、`response` 即四個中斷點).中斷以 `test/tools/cutProxy.mjs` 之 `cutAt` 依封包型別為之,不以等待時間.
 
 ### R-HANDLE-01 `opt.handleMessage`:處理函數了結且成功後才向 broker 確認(2026-12-16 新增,排程第 1282 項)
 
