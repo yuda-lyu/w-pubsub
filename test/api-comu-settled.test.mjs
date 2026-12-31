@@ -104,7 +104,7 @@ describe('api-comu-settled', function() {
             if (stage === 'subscribe') { //收件主題之訂閱於斷線時失敗, 不發布; 斷線前已逾時者為逾時
                 return { value: reason === 'timeout-online' ? 'reject request timeout' : 'reject Error(Connection closed)', nBefore: 0, nServer: 0, nExec: 0 }
             }
-            if (reason === 'wait' && (session === 'kept' || stage === 'offline')) { //仍在等待者照常送達且恰一次
+            if (reason === 'wait' && (session === 'kept' || ['offline', 'gap'].includes(stage))) { //仍在等待者照常送達且恰一次; 無session而已交給mqtt.js者除外
                 return { value: 'ok', nBefore, nServer: 1, nExec: 1 }
             }
             let value = { 'wait': 'reject connection lost', 'timeout': 'reject request timeout', 'timeout-online': 'reject request timeout', 'clear': 'reject client cleared' }[reason]
@@ -228,26 +228,72 @@ describe('api-comu-settled', function() {
         assert.equal(countIn('ghost-05'), 0)
     })
 
-    it('T-SET-06: 上線被喚醒後隨即又斷線者續等, 不交由mqtt.js暫存: 其後逾時即不送出, 未逾時者於再上線時送出恰一次', async function() {
-        let c = await newReq({ clientId: 'st-06' })
-        let pmGhost = expectReject(ask(c.req, 'ghost-06', { timeout: 2000 }), 15000, 'ghost')
-        let pmKeep = ask(c.req, 'keep-06', { timeout: 30000 })
-        c.client.stream.emit('close') //同一輪內即通知斷線: 兩請求停在交給mqtt.js之前
-        await goOffline(c)
-        let n = 0
-        c.req.on('connect', () => {
-            if (++n === 1) {
-                c.client.stream.emit('close')
-                c.proxy.cut()
-            }
+    //dropAtConnect, 下一次上線之當下(等待者已被喚醒而尚未交給mqtt.js)即通知斷線
+    let dropAtConnect = (c) => {
+        c.req.once('connect', () => {
+            c.client.stream.emit('close')
+            c.proxy.cut()
         })
-        await goOnline(c)
-        assert.equal(await pmGhost, 'request timeout')
-        await goOnline(c)
-        assert.equal(await guardPm(pmKeep, 15000, '未逾時者'), 'keep-06')
-        assert.equal(await guardPm(ask(c.req, 'barrier-06'), 15000, '屏障'), 'barrier-06')
-        assert.deepEqual(['ghost-06', 'keep-06'].map((x) => countIn(x)), [0, 1])
-    })
+    }
+
+    for (let [name, optClient] of [['有給clientId', { clientId: 'st-06' }], ['未給clientId', {}]]) {
+        it(`T-SET-06[${name}]: 上線被喚醒後隨即又斷線者續等, 不交由mqtt.js暫存: 其後逾時即不送出, 未逾時者於再上線時送出恰一次`, async function() {
+            let [ghost, keep] = [`ghost-06-${name}`, `keep-06-${name}`]
+            let c = await newReq(optClient)
+            let pmGhost = expectReject(ask(c.req, ghost, { timeout: 2000 }), 15000, 'ghost')
+            let pmKeep = ask(c.req, keep, { timeout: 30000 })
+            pmKeep.catch(() => {}) //其結果於下方判定
+            c.client.stream.emit('close') //同一輪內即通知斷線: 兩請求停在交給mqtt.js之前
+            await goOffline(c)
+            dropAtConnect(c)
+            await goOnline(c)
+            assert.equal(await pmGhost, 'request timeout')
+            await goOnline(c)
+            assert.equal(await guardPm(pmKeep, 15000, '未逾時者'), keep)
+            assert.equal(await guardPm(ask(c.req, 'barrier-06'), 15000, '屏障'), 'barrier-06')
+            assert.deepEqual([ghost, keep].map((x) => countIn(x)), [0, 1])
+        })
+    }
+
+    for (let [name, optClient] of [['未給clientId', {}], ['有給clientId而伺服器端已無其session', { clientId: 'st-11' }]]) {
+        it(`T-SET-11[${name}]: 重連後無session時依請求是否已送出而定: 已送出而未回應者(已獲確認與未獲確認)皆reject connection lost, 斷線期間發出而上線後隨即又斷線者續等並於再上線時送出恰一次`, async function() {
+            let s2 = srv
+            if (optClient.clientId) {
+                s2 = await newServer()
+                closers.push(() => guardPm(s2.wps.clear(), 15000, 'server2之clear'))
+                let p2 = await startProvider(s2, { ...opt, port: s2.port }, 'st-svc')
+                closers.push(() => guardPm(p2.wpc.clear(), 15000, '提供者2之clear'))
+            }
+            let [acked, unacked, keep] = ['acked', 'unacked', 'keep'].map((x) => `${x === 'keep' ? '' : 'ghost-'}${x}-11-${name}`)
+            let c = await newReq(optClient)
+            let settled = []
+            let run = (input) => ask(c.req, input, { timeout: 30000 }).then((r) => settled.push([input, r]), (err) => settled.push([input, `reject ${err}`]))
+
+            //acked: 已獲確認而等待回應; unacked: PUBLISH已送出而未到達伺服器端
+            let pmAck = waitEvent(c.client, 'packetreceive', { pred: (p) => p.cmd === 'pubcomp', ms: 15000 })
+            let pms = [run(acked)]
+            await provider.waitInput(acked)
+            await pmAck
+            c.proxy.pass('up', false)
+            pms.push(run(unacked))
+            await c.proxy.waitDrop('up')
+            await goOffline(c)
+
+            //斷線期間發出, 上線當下又斷線
+            let pmKeep = run(keep)
+            c.proxy.setTarget(s2.port)
+            dropAtConnect(c)
+            await goOnline(c)
+            await guardPm(Promise.all(pms), 15000, '已送出者')
+            assert.deepEqual(settled, [[acked, 'reject connection lost'], [unacked, 'reject connection lost']])
+
+            await goOnline(c)
+            await guardPm(pmKeep, 15000, '未送出者')
+            assert.deepEqual(settled[2], [keep, keep])
+            assert.equal(await guardPm(ask(c.req, 'barrier-11'), 15000, '屏障'), 'barrier-11')
+            assert.deepEqual([countIn(acked, s2), countIn(unacked, s2), countIn(keep, s2)], [s2 === srv ? 1 : 0, 0, 1])
+        })
+    }
 
     //spyLongTimer, 記錄逾100秒之計時器, 回傳{ left(尚未清除者之數目), made(建立數), restore }
     let spyLongTimer = () => {
@@ -311,6 +357,34 @@ describe('api-comu-settled', function() {
         let r = await expectReject(ask(c.req, 'ghost-08', { timeout: 100, onTrace: (e) => seen.push([e.type, countWaiters(c.req)]) }), 15000, 'ghost')
         assert.equal(r, 'request timeout')
         assert.deepEqual(seen, [['start', 0], ['timeout', 0], ['settle', 0]])
+    })
+
+    it('T-SET-12: optReq.onTrace之settle事件之by為實際勝出者: 逾時(等待上線中、等待回應中)為timeout且呼叫端得固定字串, 成功、clear()為pm; 於timeout事件內呼叫clear()者仍為逾時', async function() {
+        let c = await newReq()
+        let run = async(input, optReq = {}, f = null) => {
+            let evs = []
+            let pm = ask(c.req, input, {
+                timeout: 30000,
+                ...optReq,
+                onTrace: (e) => {
+                    evs.push(e.type === 'settle' ? [e.type, e.by, e.ok] : [e.type])
+                    if (e.type === 'timeout' && f) {
+                        f()
+                    }
+                },
+            })
+            let r = await guardPm(pm.then((v) => v, (err) => `reject ${typeof err} ${err}`), 15000, input)
+            return [r, evs]
+        }
+        let byTimeout = ['reject string request timeout', [['start'], ['timeout'], ['settle', 'timeout', false]]]
+        assert.deepEqual(await run('in-12'), ['in-12', [['start'], ['settle', 'pm', true]]])
+        assert.deepEqual(await run('ghost-12-a', { timeout: 300 }), byTimeout) //已送出, 等待回應中
+        await provider.waitInput('ghost-12-a')
+        await goOffline(c)
+        assert.deepEqual(await run('ghost-12-b', { timeout: 100 }), byTimeout) //等待上線中
+        let pmWait = run('ghost-12-c')
+        assert.deepEqual(await run('ghost-12-d', { timeout: 100 }, () => c.req.clear()), byTimeout)
+        assert.deepEqual(await pmWait, ['reject string client cleared', [['start'], ['settle', 'pm', false]]])
     })
 
     it('T-SET-09: 請求已逾時後才到之回應不改變結果, 其後之請求照常', async function() {

@@ -218,6 +218,70 @@ describe('api-publish-guard', function() {
         assert.deepStrictEqual(topics, [])
     })
 
+    //clearOnRead, 讀取鍵k時呼叫clear()之物件或陣列
+    let clearOnRead = (target, k, v, f) => Object.defineProperty(target, k, {
+        enumerable: true,
+        get: () => {
+            f()
+            return v
+        }
+    })
+
+    //toJsonWith, 序列化時先呼叫f再得v之物件
+    let toJsonWith = (v, f) => ({
+        toJSON: () => {
+            f()
+            return v
+        }
+    })
+
+    for (let bOnline of [true, false]) {
+        it(`T-PG-21[${bOnline ? '已上線' : '離線'}]: 讀取引數或序列化期間呼叫clear()者, 不論內容是否有效、是否超過大小上限皆以client cleared拒絕, 不送出: 發布、訂閱、取消訂閱、服務調用`, async function() {
+            let topics = spyPublish()
+            let subs = []
+            for (let k of ['subscribe', 'unsubscribe']) {
+                let orig = mqtt.MqttClient.prototype[k]
+                mqtt.MqttClient.prototype[k] = function(...args) {
+                    subs.push(k)
+                    return orig.apply(this, args)
+                }
+                closers.push(() => {
+                    mqtt.MqttClient.prototype[k] = orig
+                })
+            }
+            let port = bOnline ? (await newServer()).port : await getFreePort()
+            let n = 0
+            let big = 'x'.repeat(200)
+            for (let [name, C, run] of [
+                ['發布, 大小未超過', WPubsubClient, (c, f) => c.publish('pg/21', toJsonWith(1, f))],
+                ['發布, 大小超過', WPubsubClient, (c, f) => c.publish('pg/21', toJsonWith(big, f), 0)],
+                ['發布, 存取器', WPubsubClient, (c, f) => c.publish('pg/21', clearOnRead({}, 'a', 1, f))],
+                ['訂閱, 物件', WPubsubClient, (c, f) => c.subscribe({ 'pg/21': clearOnRead({}, 'qos', 1, f) })],
+                ['訂閱, 物件而無效', WPubsubClient, (c, f) => c.subscribe({ 'pg/21': clearOnRead({}, 'qos', 3, f) })],
+                ['訂閱, 陣列', WPubsubClient, (c, f) => c.subscribe(clearOnRead([], 0, 'pg/21', f))],
+                ['取消訂閱, 陣列', WPubsubClient, (c, f) => c.unsubscribe(clearOnRead([], 0, 'pg/21', f))],
+                ['取消訂閱, 陣列而無效', WPubsubClient, (c, f) => c.unsubscribe(clearOnRead([], 0, '', f))],
+                ['服務調用, 大小未超過', WPubsubClientComu, (c, f) => c.reqServiceFunc('s', 'f', toJsonWith(1, f))],
+                ['服務調用, 大小超過', WPubsubClientComu, (c, f) => c.reqServiceFunc('s', 'f', toJsonWith(big, f))],
+            ]) {
+                let optClient = { url, port, token, clientId: `pg-21-${++n}`, timeReconnect: 60000, maxMessageBytes: 150 }
+                let c = track(C === WPubsubClientComu ? new C('', [], optClient) : new C(optClient))
+                c.on('error', () => {})
+                if (bOnline) {
+                    await waitEvent(c, 'connect')
+                }
+                let nCall = 0
+                let pm = run(c, () => {
+                    nCall++
+                    c.clear()
+                })
+                assert.strictEqual(await expectReject(pm, 3000, name), 'client cleared', name)
+                assert.ok(nCall > 0, `前提: ${name}已呼叫clear()`)
+            }
+            assert.deepStrictEqual([topics, subs], [[], []])
+        })
+    }
+
     //---- R-CLIENT-12: opt.maxMessageBytes ----
 
     //wireSize, PUBLISH封包之線上大小(MQTT 3.1.1 §2.2.3、§3.3): 另行計算, 不取自實作

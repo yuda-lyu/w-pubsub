@@ -250,4 +250,49 @@ describe('api-raw-payload', function() {
         }
     })
 
+    it('T-RAW-07: 使用端覆寫emit而沒有message監聽器者, 事件與處理函數所得之raw亦各為一份; 還原為原emit後不再多複製', async function() {
+        let evs = []
+        let emitOrigin = subFun.emit
+        subFun.emit = function(name, ...args) {
+            if (name === 'message') {
+                let text = Buffer.from(args[0].raw).toString()
+                args[0].raw.fill(0)
+                evs.push([text, args[0].raw])
+            }
+            return emitOrigin.call(this, name, ...args)
+        }
+        try {
+            assert.strictEqual(subFun.listenerCount('message'), 0, '前提: 沒有message監聽器')
+            await sendForeign('raw/t', 'plain')
+            await recv(1)
+        }
+        finally {
+            subFun.emit = emitOrigin
+        }
+        assert.strictEqual(evs.length, 1)
+        assert.strictEqual(evs[0][0], 'plain')
+        assert.deepStrictEqual([...funArgs], [[{ topic: 'raw/t', message: '', raw: new Uint8Array(Buffer.from('plain')) }]])
+        assert.ok(evs[0][1].buffer !== funArgs[0][0].raw.buffer, '各有自己之位元組')
+
+        //還原後, 以位元組陣列之slice次數計
+        let size = 4322
+        let proto = Object.getPrototypeOf(Uint8Array.prototype)
+        let orig = proto.slice
+        let n = 0
+        proto.slice = function(...args) {
+            if (Object.getPrototypeOf(this) === Uint8Array.prototype && this.length === size) {
+                n++
+            }
+            return orig.apply(this, args)
+        }
+        try {
+            await sendForeign('raw/t', Buffer.alloc(size, 'x'))
+            await recv(2)
+        }
+        finally {
+            proto.slice = orig
+        }
+        assert.strictEqual(n, 0)
+    })
+
 })

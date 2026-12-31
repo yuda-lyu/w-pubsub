@@ -1,0 +1,75 @@
+# 累積經驗:用戶端:等待上線、引數、長度上限與 `clear()`
+
+本檔為 `experience.md` 之分冊(2026-12-30 起,只搬移),總說明與索引見該檔.內文之「本檔」「上節」「下表」等為拆分前之說法,所引之條號與節依索引找到所在之檔.
+
+## 事件驅動等待上線之改寫與其測試(2026-12-02 ps814)
+
+- **設計取捨**:等待者掛**內部**事件 `__online__`(`ev.on`/`ev.off`,不用對外之 `connect`)並於 `client.on('connect')` 先喚醒、再 `emit('connect')`.理由:①使用者 `removeAllListeners('connect')` 不會使等待者懸置;②對外 `connect` 監聽器於同步拋錯時,eventemitter3 之 `emit` 外拋並中止其後之監聽器,等待者若排在其後即不被喚醒(修前之 `online` 旗標輪詢不受此影響,故須保留此性質);③測試可由 `listenerCount('__online__')` 直接觀察「等待中之呼叫數」與洩漏.`ev` 為 eventemitter3,`emit` 迭代時監聽器自我移除安全(`removeListener` 建新陣列).worker 版僅轉發 `toolg/gDistRollup.mjs` 之 `evNames` 所列事件,內部事件不外洩.
+- **逾時語意以單一計時器還原**:`waitFun` 預設 attemptNum 200、週期 1000 ms,第 201 個週期仍未成立才 reject 字串 `'exceeded attemptNum'`,即 201000 ms;新實作一個 `setTimeout(201000)`.逾時處不需再查 `online`(等待者只存在於 offline 期間,任何上線已喚醒並清除計時器,該分支不可達,已刪).`clear()` 後仍在等待者與修前相同,等到逾時才 reject,計時器仍拖住行程至多 201 秒(修前之 `setInterval` 亦然)——**此項已於 2026-12-17(ps1300)改為 `clear()` 即 reject 並清計時器,見 R-CLIENT-10 與本檔末節**.
+- **以假時鐘證明「不依賴輪詢週期」比量測毫秒穩**:呼叫前以 `mock.timers.enable({ apis: ['setInterval'] })` 凍結(不 tick),修前之 `waitFun` 永不完成(10 秒防懸置逾時而紅),修後於 connect 後即完成;與負載無關.逾時語意則同時凍結 `setTimeout` 與 `setInterval`,逐 1000 ms 推進並 `await setImmediate`(不被凍結)排空微任務,**新舊實作同一案皆綠**(修前亦綠即「語意不變」之證據,見規則帳本 02e、02f).白箱斷言(`listenerCount`)與黑箱斷言(完成與否)分案,修前才能對黑箱案保持綠.
+- **`mock.timers` 之陷阱**:①凍結窗內 mqtt 重設 keepalive 時,被凍結之 `clearInterval` 清不掉**凍結前已建立**之真實計時器,行程於測試結束後被拖住(單檔 mocha 不退出,`quiet-run` 逾時 300 秒才結束);已 online 之案須先凍結再建 client,並於假時鐘仍啟用時 `clear()`.以 `node --import <腳本>` 於數秒後印 `process.getActiveResourcesInfo()` 與 `process._getActiveHandles()` 可定位(mocha 之 `--import` 於 Windows 路徑會 `ERR_UNSUPPORTED_ESM_URL_SCHEME`,改 `node --import ./x.mjs node_modules/mocha/bin/mocha.js …`).②`mock.timers.reset()` 放 `afterEach`,失敗時亦還原.③mocha 於載入時保存原始計時器,不受凍結影響.
+- **逾時計時器洩漏之觀察**:測試內暫時包覆 `globalThis.setTimeout`/`clearTimeout`(延遲 ≥ 100000 ms 者記錄),完成後斷言每個等待上限之計時器皆已被清除(`finally` 還原);變異「喚醒後不清計時器」僅此案抓得到.
+- **以實跑對照修前之時刻**(一次性探測腳本,未入庫:建 client 不等 connect 即呼叫,記 connect 與完成時刻;修前之鏡像以 `git archive` 或改前副本取得):修前 connect 後 993~1015 ms,修後 1~5 ms.
+
+## 超長字串欄位與長度上限(2026-12-12 ps1082)
+
+- **超長字串欄位之症狀分兩段,只看呼叫結果會低估**:mqtt-packet 9.0.2 之 `writeString` 對超過 65535 之長度,於固定標頭與 messageId 已寫出後才拋錯——呼叫端看到的是一個原生 `TypeError`(像是「已妥善 reject」),但連線已停在半個封包,其後之呼叫與 `clear()` 懸置,斷線時(含 broker 之 keep-alive 逾時,約 90 秒,使用端什麼都不做也會到)內部 Promise 未處理而行程結束.探測腳本須在該呼叫之後再做一次一般操作、再關連線,並以子行程看離開碼.
+- **同一機制不限 topic**:本輪實測 `clientId`、`token`(CONNECT 之密碼欄)超長亦使行程結束;限長要逐欄查,不只查被回報之欄.
+- **限長放在入口後,下游之同一檢查成為不可達**:`clientId` 於建構限 65523 後,`reqServiceFunc` 之收件 topic 檢查與 `replyTo` 之 `chkTopicPub` 皆不可能成立,留著只會在機械變異時存活;一併移除並把判定收在 `chkByteLen` 一處.
+- **「行程不再崩潰」只能在子行程驗**(mocha 自行攔 `uncaughtException`):子行程不掛任何全域攔截,印一行 `RESULT <json>` 並以離開碼斷言;子行程只綁 127.0.0.1 之埠由 `listen(0)` 取.
+- **陣列與物件引數於「檢查後、等待上線、才送出」之間可被呼叫端改寫**:檢查與送出須取同一份呼叫當下之副本,否則檢查形同虛設;測試以「呼叫後立刻 push 超長項、之後才啟動 broker」驗.`subscribe` 與 `unsubscribe` 各自傳送,兩者都要驗(只驗 `subscribe` 時把 `unsubscribe` 改送原引數仍全綠).
+- **文件列公開函數接受之引數形式,須逐函數核對第三方碼或實測,不能由同類函數類推**:mqtt.js 之 `subscribe` 收 `{ 主題: { qos } }` 物件而 `unsubscribe` 不收——給物件時送出空清單,mqtt-packet 銷毀連線(該呼叫 reject `Connection closed`、隨後重連).
+- **淺副本只固定主題清單**:物件形式之 `{ qos }` 值仍為原參考,文件寫「取副本」須寫明固定的是哪一層.
+
+## `opt.token` 超長與 `unsubscribe` 引數型別(2026-12-12 ps1091)
+
+- **超長 `token` 之崩潰在約 30 秒後,不在呼叫當下**:建構時 `new MqttClient` 已完成、CONNECT 於編碼途中拋同步 `TypeError`(呼叫端得到例外而以為已擋下),但 client 物件存活;broker 約 30 秒後因 `connectTimeout` 關閉連線,mqtt.js 之重連計時器再編碼同一 CONNECT 而拋出,位於計時器回呼內,成未捕捉例外使行程結束(探測腳本離開碼 11、真實 Node 為 1).外層 `try/catch` 擋不住.探測須等至少 35 秒再看離開碼.
+- **修前版之超長 `token` 洩漏之用戶端會污染同一個 mocha 行程**:修前鏡像跑時,先前案例建出之半開 client 於後續案例執行期間觸發 `Uncaught TypeError`,被歸給無關之案例,甚至使 mocha 本身結束(api-opt、api-topic-limit 於合併跑時皆沒跑完).分類修前紅須**逐檔、必要時以 `--grep` 逐案**對鏡像跑並加 `--exit`;合併跑所見之紅不能全當成該案之紅.T-TOKEN-04(子行程)單獨以 `--grep` 才得乾淨之 3 紅.
+- **修前之行為保持案與紅案要分開記**:同一檔內 T-TOKEN-02(65535 位元組邊界照常連線)、T-UNSUB-03(有效引數照常)、T-UNSUB-05(讀取即拋錯之引數)於修前即綠,是「有效輸入之行為與協定不變」之證據,不是鑑別力不足;變更表須各標「修前綠(行為保持)」.
+- **mqtt.js 之 `unsubscribe` 之失敗形狀依型別分三種**:物件、數字、布林、bigint、symbol、包裝字串、類陣列、`Date`、`Map`、`''`(含陣列之 `''` 項)使連線被銷毀(reject `Connection closed` 且重連);`null`、`undefined`、陣列之非字串項為原生 `TypeError`(連線不中斷);`[]` 為 `Error('Invalid topic empty_topic_list')`.只修第一種之收嚴會留下訊息不一致,故以單一函數 `errTopicUnsub` 一次判定;`[]` 維持由 mqtt.js 回應(不送出、不中斷),不納入以免改動既有行為.
+- **同類之 `subscribe` 缺陷更嚴重,本輪列範圍外**:`subscribe` 給 `''`、`new String`、類陣列物件、含 `''` 之陣列時連線被銷毀,且 session 重送訂閱使其**反覆重連**(實測 1.2 秒內 `close` 6 次);因需裁示(`subscribe` 之行為屬公開函數之嚴格化)而未動,列入狀態檔之已知缺口.
+- **新增進入封包之字串欄位時,先列「進入封包之字串全集」表**(`clientId`、`token`→`username`、`password`、topic、payload、`will`、`properties`):以 `mqtt.connect` 之選項鍵為全集,本套件只有五個鍵、無 `will`,故只有 `token` 與 `clientId` 需限長;日後增加選項鍵須先併入表並限長(R-CLIENT-05).
+- **子行程輔助抽出共用檔**:`childLongTopic`、`childLongToken` 皆需「只綁回送位址、`listen(0)` 取埠、安全逾時、單行 `RESULT` 輸出」,抽為 `test/tools/childCommon.mjs`;抽出後須單獨重跑原測試(T-TOPIC-08)確認行為保持.
+- **以 Edit 改 CRLF 檔不需改行尾**:Edit 保留原檔行尾;改完以 node 計 `\r\n` 與 `\n` 數核對(本輪 `README.md`、`src/WPubsubClient.mjs` 全 CRLF,其餘 src、test、sgud 全 LF,無混雜);Git Bash 之 `grep -c $'\r'` 把 LF 檔誤報為全 CRLF(`sgud/` 三檔實測誤報),不可用(見 ps927b 條).
+- **「不送出」類之斷言要走到上線之後**(外審指出):T-UNSUB-04 初版只驗離線時即 reject,標題卻宣稱「不於其後上線時送出」;無效引數若被排入上線後才送出,離線時之 reject 照綠.改為於同一埠起 broker 使之上線,再斷言無 `close`、server 無 `client-out`、訂閱與發布往返照常;並以鏡像根植入「reject 之外仍 `waitOnline().then(() => client.unsubscribe(tp))`」之變異驗鑑別力(該變異於上線時使連線被銷毀,上線後之訂閱 reject `Connection closed`,案轉紅).離線案之埠以 `listen(0)` 取得再關閉,其後由 `startServer` 於同一埠啟動(兩步之間之競爭只在他程序恰佔該埠時才會發生,測試內之 client 每 100 ms 重連,不依賴埠之「保持關閉」).
+- **斷言「以原生拋出之錯誤 reject」不要用 `Error || string` 之寬鬆析取**:已撤銷之 `Proxy` 於 `Array.isArray` 即拋原生 `TypeError`、取值拋錯之 `Proxy` 陣列於 `slice` 拋該存取器之 `Error('boom')`,各自斷言(`instanceof TypeError`;訊息為 `boom`);寬鬆析取連本套件之固定訊息(字串)都會通過.
+- **`token` 為 `undefined`、`null` 視同未給**(外審之「無法判斷」,以一次性探測核實):傳給 `mqtt.connect` 之 `username` 皆為 `''`,不拒絕;README、JSDoc 之「給了而非字串」不含此二者.
+
+## `subscribe` 之引數型別(2026-12-12 ps1091b)
+
+- **先探測全表再設計,表之列要涵蓋第三方碼之各條分支**:對 `subscribe` 以約 100 種引數形式(字串、陣列、物件、非字串、第 2 引數)逐一實呼並記錄「結果/拒絕值/`connect`／`close`／`offline` 計數/server 端 `client-out`」,得四種失敗形狀:連線被銷毀(`Connection closed` 且反覆重連)、原生 `TypeError`、`Error('Invalid topic empty_topic_list')`、靜默通過(`qos` 為 `3`、`-1`、`1.5`、`NaN` 者 broker 授予 0).只修第一種會留下訊息不一致,故以單一判定函數一次分流.探測腳本只匯入 `src`,**不可與機械變異同時跑**(變異期間 `src` 被改寫);等變異結束、確認雜湊相同後再探.
+- **mqtt.js 之 `subscribe` 物件形式之內部細節決定檢查寫法**:鍵 `resubscribe` 是旗標(取後自物件刪除),不是主題(mqtt 5.18.1 起改為一般主題名,本套件隨之不再特別看待);`subOptions = subOptions || opts` 使「值為 falsy(`null`、`undefined`、`0`、`false`、`''`、`NaN`、`0n`)」改用第 2 引數,「值皆為非空物件」時第 2 引數不被讀取;故第 2 引數 `qos` 只對字串與陣列形式檢查,物件形式不檢查,以免拒絕原本可用之呼叫(`subscribe({ t: { qos: 1 } }, 3)`).
+- **副本不可展開(spread)後再檢查型別**:初版 `snapTopic` 以展開複製,字串被拆成字元、物件之原型與型別資訊遺失,檢查全判為有效;改為只複製陣列與一般物件(`isPlainObj`),其餘原樣回傳,使「檢查之值即送出之值」且型別資訊保留.物件以 `Object.fromEntries(Object.entries(…))` 複製,鍵為 `__proto__` 時仍成自有屬性、不改副本之原型.
+- **各主題之選項物件為原參考,要複製到第二層**:檢查 `v.qos` 後、等待上線期間呼叫端改寫該物件,送出者即改變;`snapTopic` 對值為一般物件者各複製一層(測試 T-SUB-07 於離線時改寫 `qos` 與增鍵)。
+- **修前探測得「有效輸入之行為保持」之證據要與紅案分開記**:T-SUB-05(有效之字串、陣列、物件、無原型、`resubscribe` 旗標、萬用字元、`[]`／`{}` 維持 mqtt.js 之 Error)與 T-SUB-08(讀取即拋錯之引數)於修前鏡像即綠,其餘 6 案紅.
+- **`reject` 輔助函數連 server 端一併斷言**:每個無效引數之案不只斷言 reject 訊息,另斷言連線計數 `1／0／0`、server 無 `client-out`、server 無新增之 SUBSCRIBE 事件、既有訂閱照常;只斷言訊息時,「reject 後仍排入上線後送出」之缺陷測不到(T-SUB-06 於同一埠上線後驗證).
+- **機械變異之存活 4 項皆為 `return ''` → `undefined` 之等價**:`errTopicSub`(兩處合格回傳)、`errTopicUnsub`、`errSubQos` 之回傳值只被 `||` 與 `if (msgBad)` 做真假判斷,各只有一個呼叫點;處置欄寫可重跑之依據(Grep 呼叫點數)。變異編號依每次執行之位移而異,不引編號。`--base HEAD` 會連同前一輪(ps1091)尚未提交之改動行一併變異(本輪 109 項),`--test-files` 以逗號分隔(空白分隔會被當用法錯誤)。
+- **`publish` 之 `qos` 引數之探測(15 種形式,範圍外,未改;ps1091b 當時之結論,ps1091c 已更正並處置,見下節)**:`3`、`-1`、`1.5`、`true`、`{}`、函數以原生 `TypeError: Cannot read properties of undefined (reading '0')` reject(不送出),字串、`NaN`、包裝數字、bigint、`null` 靜默收下;故嚴重度遠低於 `subscribe`,列需裁示.「無效值不中斷連線」與「字串一律靜默收下並送出」兩點不精確:字串 `'x'`、`'3'` 為原生 `TypeError`,`'0'`、`[0]`、`new Number(0)` 之封包畸形(下節).
+
+## `publish` 之 `qos` 引數(2026-12-12 ps1091c)
+
+- **主控裁示後才做**:ps1091b 探測列為範圍外,主控複審裁示 ③A(同 `subscribe` 之 `isQos` 檢查,無效即 reject 固定訊息);同批之①A(修前可用而改拒絕者維持拒絕)、②A(物件形式不檢查第 2 引數)亦照辦.dspec K3 草案(無效即改用預設)不適用於位置引數之 `qos`,已由裁示涵蓋.
+- **每個無效形式一案(`for … it`),才得逐形式之修前紅表**:33 種無效值於修前鏡像根各自紅或綠一目了然(`null`、`''`、`NaN`、`false`、`0n` 為 `應reject卻resolve`,server 端收到 1 筆 QoS 0;`'1'`、`'2'`、`[1]`、`[2]`、`new Number(1)`、`new Number(2)`、`1n`、`2n` 同為 `應reject卻resolve`,server 端收到 1 筆且封包 qos 為該值;`'0'`、`[0]`、`new Number(0)` 於 4 秒內 server 端 0 筆〔原因:mqtt-packet `writeToStream.js:320,345,366` 以 `qos` 之真假決定長度含 2 位元組之 messageId、而寫出時以 `qos > 0` 決定寫不寫,字串 `'0'`、`[0]`、`new Number(0)` 為真而不大於 0;`mqtt-packet.generate` 實測 `qos: '0'` 得 `30 06 00 01 61 62`(剩餘長度 6,其後只有 4 位元組),封包畸形,broker 之解析會多等 2 位元組而吞掉其後封包之開頭——其後再發有效封包之實測見下兩條〕;`'x'`、`'3'`、`'00'`、`'10'`、`' 1'`、`3`、`-1`、`1.5`、`Infinity`、`-Infinity`、`true`、`{}`、`[]`、`[3]`、`[1,2]`、`3n`、`new Number(3)`、symbol、函數、含 `valueOf` 之物件為原生 `TypeError: Cannot read properties of undefined (reading '0')`;已撤銷之 Proxy 為 `Cannot perform 'get' on a proxy that has been revoked`).修前 1 passing(行為保持之 T-PUBQ-01)、37 failing;修後 38 passing.單案合併成一個大案時,第一個失敗即中止,看不出其餘形式之修前形狀.
+- **修前鏡像根之行為保持案若紅,先查測試本身**:T-PUBQ-01 於首輪修前跑即紅,並非產品之差異,而是測試之同步缺陷——**QoS 0 發布時 broker 先分送給訂閱者、之後才發 `publish` 事件(`aedes.js` 之 `callPublished` 於 `emitPacket` 之後)**,訂閱者收到訊息時 server 端之 `publish` 事件紀錄尚無該筆(aedes `lib/handlers/publish.js`:QoS 0 直接 `broker.publish`;QoS 1 先寫 PUBACK 再 `broker.publish`〔`:92-97`〕,故用戶端之 resolve 亦可能早於事件;QoS 2 先 `incomingStorePacket` 持久化、再 `broker.publish`、最後才寫 PUBREC〔`:79-84`〕,事件早於確認但較 QoS 0／1 晚).改以 `servedPub`(先查紀錄、無才等 `publish` 事件;查與掛監聽之間無 `await`)取得,斷言「server 端收到」須以事件為閘門,不以「訂閱者已收到」推論.
+- **更正 ps1091b 之探測(「無效值不中斷連線」)**:字串 `'0'`(及同形之 `[0]`、`new Number(0)`,實測各 1 次同)於**呼叫當下**不中斷,但其封包畸形(`30 06 00 01 61 62`,剩餘長度多 2 位元組),同一連線上下一個封包之開頭被併入,server 端先收到一筆 topic 正確而 payload 殘缺(解析為空)之 PUBLISH,其後之解析錯亂使 broker 切斷連線、用戶端重連(`client-out` 1、`connect` 2、`close` 1、`offline` 1;`'0'` 後接 QoS 1、QoS 0 各一個有效發布,修前鏡像 4 次皆同;修後 `'0'` 被拒,連線與其後兩筆發布皆正常).單發一筆再等 4 秒觀察不到,須「其後再發一個封包」才現形;探測無效引數對連線之影響時,於無效呼叫之後再發有效封包,不只看該呼叫之結果與計數.
+- **「不送出」以 server 端之 PUBLISH 紀錄斷言,不以訂閱者之收件匣**:修前靜默送出者(`'1'`、`null` 等)之訊息可能晚於其後之有效訊息到達收件匣;`reject` 輔助函數於其後發一個 QoS 1 之有效發布並等其確認(同一連線之封包依序處理,此時先前封包之事件已記錄),再斷言自此 client 新增之 PUBLISH 恰為該有效發布一筆.**一筆 QoS 1 之往返不足以涵蓋以 QoS 2 誤送出者**:aedes 並行處理同一段 socket 資料內之封包(`lib/client.js` 之 `enqueue`),QoS 2 須先 `incomingStorePacket` 持久化才 `broker.publish`(`aedes.js` 之 `callPublished` 於 `emitPacket` 之後才發 `publish` 事件,各 QoS 皆然),其事件可晚於其後之 QoS 1;植入「送出後才 reject」之變異(外審所提)時,`'2'`、`[2]`、包裝數字 2、`2n` 於僅以 QoS 1 往返之版本存活.`reject` 輔助函數因此於 `intact`(QoS 1)之後再發一筆 QoS 2 之有效發布並等其完成(PUBCOMP,持久化操作依序完成)才數筆數,新增筆數應恰為該兩筆;補上後該變異於所有「mqtt.js 實際會送出」之形式(`null`、`'0'`、`'1'`、`'2'`、`''`、`NaN`、`false`、`[0]`、`[1]`、`[2]`、包裝數字 0／1／2、`0n`／`1n`／`2n`)皆被殺,存活者只剩 mqtt.js 本就以原生 `TypeError` 拒絕而不送出之形式(與正確實作無法區分,等價).
+- **嚴格相等之判定對讀取即拋錯之值免疫**:`isQos` 為 `===`,不轉型、不讀屬性,已撤銷之 Proxy、各陷阱拋錯之 Proxy、`valueOf`／`toString`／`Symbol.toPrimitive` 拋錯之物件皆直接判為無效而 reject 固定訊息(T-PUBQ-03);斷言實際值可能不可讀時以 `assert.ok` 加固定訊息,標籤函數不 inspect 該值.
+- **預設引數只對 `undefined` 生效**:`publish(t, m, undefined)` 與省略同為 2,`null` 不是未給而被拒;`-0 === 0` 為真,`-0` 視同 0(server 端收到 qos 0).
+- **改規則帳本標題引用時要連同引用處一併改**:README 該節標題由 `token length, subscribe and unsubscribe arguments` 改為含 `publish`,規則帳本之變更紀錄與狀態檔之已處置列皆引了舊標題,漏改即成死連結;改標題前先 Grep 舊標題全文.
+- **帳本之行號要跟著 JSDoc 增減**:類別 JSDoc 加 2 行使其後之 `subscribe`／`unsubscribe`／`publish` 與 `token` 讀取之行號全後移;R-CLIENT-05 之行號自 ps1091b 起即已過時(`:241-243` 實為 `:306-307`),本輪一併重核.行號只供導覽,可靠之索引為函數名與盤點指令.
+
+## `clear()` 後殘留之等待上線計時器(2026-12-17 ps1300;Node 24.22.1、mqtt 5.17.0、wsemi 1.9.116)
+
+- **先讀 HEAD 版與帳本,再信任務書之前提**:任務書寫「`clear()` 中止等待者」,實況是 HEAD 之 `clear()` 不喚醒等待者——promise 懸置約 201 秒才 reject,`waitOnline` 之 201000 ms 計時器同時使行程多活;而規則帳本(R-CLIENT-02、R-CLIENT-09)與本檔舊註記明文把「`clear()` 後仍在等待者等到逾時才 reject」記為刻意.處置:改為立即 reject(行為變更,R-CLIENT-10),舊註記改指向新條目,不悄悄覆寫.
+- **現象只在「行程自然結束」時看得到**:修前離線用戶端 `subscribe` 後 `clear()`:`clear()` 於 394 ms 返回,等待者於 201087 ms 才 reject,行程於 201088 ms 結束;只 `clear()`、無等待者者 355 ms 即結束.本套件自身之全套(序列 `--no-parallel`)於修前與修後「最後一案後到行程結束」皆約 0.01 秒,因既有案沒有讓等待者在 `clear()` 後懸置,故「全套於最後一案後 5 秒內結束」**證明不了**此缺陷已修;只有「子行程不呼叫 `process.exit`、量 `clear()` 返回後到結束之時間」(`test/tools/childClearExit.mjs`、T-CW-05~07)能現形.mocha 本身不帶 `--exit` 時,行程自然結束之症狀會顯在使用端之全套尾端.
+- **定位法**:`process.getActiveResourcesInfo()` 列殘留之 `Timeout` 個數;另包裝 `globalThis.setTimeout`／`clearTimeout`,記錄 ≥ 100000 ms 之計時器與其呼叫堆疊,斷言 `clear()` 後每個長計時器皆被 `clearTimeout`.盤點 17 個探測場景(其中伺服器 11 個;其餘為用戶端／服務調用端 × 上線／離線／broker 停止、`handleMessage` 失敗後 `clear()`):殘留皆同一成因(`waitOnline`)——離線用戶端之 `subscribe`／`publish` 等待者各 1 個、離線之服務調用端 2 個(收件 topic 之訂閱與第一個 func 之訂閱);上線者與 `handleMessage` 失敗後 `clear()`(8 個計時器 → `{}`)皆乾淨.wsemi 之 `pmTimeout` 會清自己之計時器,不是成因.
+- **為何不只 `unref`**:`unref` 只讓行程不被拖住,等待者仍懸置至 201 秒、其 `__online__` 監聽仍掛著;使用端等該 promise 者(`await subscribe()`)照樣卡.故改為 `clear()` 時同步 reject 並清計時器與監聽.abort 須在 `clear()` 一開始同步執行,不隨 `bBeforeReconnect` 之延後.`bCleared` 須在 `waitOnline` 之上宣告,`clear()` 之後才呼叫者立即 reject(否則會再掛一個 201 秒計時器).
+- **reject 值不變、語意稍怪**:仍為字串 `'exceeded attemptNum'`(「逾時」字樣,非「已清除」);改為 `Error('Connection closed')`(同 ps1280 之在途發布)屬 reject 值變更,本輪不做,列待裁示.連帶之風險:未接 `.catch` 之即發即忘呼叫於 `clear()` 時得 `unhandledRejection`(修前約 201 秒後得);子行程場景之每個呼叫須立即掛處理器(`settle`)並設保險計時(3000 ms),否則子行程自己就因 `unhandledRejection` 結束而掩蓋結果.
+- **服務調用端之雜訊**:已 `clear()` 之離線 `WPubsubClientComu`,其 `procSubscribe` 之 `.catch` 會印 `subscribe topic[...] catch`;`bCleared` 時不印(T-CW-07 以 `console.log` 紀錄為 `[]` 斷言),上線者之失敗仍印.
+- **`WPubsubServer.clear()` 於啟動失敗(`listen(0)` 之外占埠)後「久不返回」未能重現**:11 種變體(占用者為一般 TCP 伺服器或另一個 `WPubsubServer`;有／無 `host`、有／無 `error` 監聽器、立即／延後 `clear()`、storage 被占用、storage 路徑為檔案下之路徑、占埠加無效 storage、兩伺服器同埠、占埠後有用戶端連入占用者)`clear()` 皆 1~76 ms 返回、行程立即結束.疑似誤判:用戶端連至被占用之埠,其 `subscribe` 之等待者使行程多活約 201 秒(已由 R-CLIENT-10 處置).自己之量測腳本若以 `sleep`／`Promise.race` 之計時器收尾,這些計時器本身也拖住行程(探測中有兩個場景曾因此顯示 5 秒之「延遲」),量行程結束時間前先排除自己之計時器(`unref` 或以子行程之結束時刻為準).
+- **修前基準複本不建連結**:`git archive HEAD src test package.json` 解到 `tmp/ps1300/pre`,Node 向上解析父層 `node_modules`;新測試檔複入後跑得 5 passing／6 failing(T-CW-01、02、03、05、06、07),行為保持者(T-CW-04、08、09、10)修前即綠.修前版之 mocha 本身因殘留計時器多活 3 分 27 秒,即症狀之直接證據.
+- **MQTT 語意之文件化(T-CW-10)**:QoS 1/2 之訊息於訂閱者「第一次訂閱」之前發布者不送達(任何 QoS);須先以固定 `clientId` 訂閱一次,其後離線期間之訊息才於同 `clientId` 重連後送達.README〈何時用／不適用〉已載.
+- **文件寫「`clear()` 之後才呼叫者」須先列出「之後」之全部時點並逐一實測**:外審(唯讀,讀碼)指出 README 與 JSDoc 之「`clear()` 之後才呼叫者立即 reject 同一字串」未涵蓋「連線仍為上線」之窗口.實測(修前 HEAD 之複本與修後皆同):已連線時 `clear()` 之後、`close` 之前呼叫三種操作,與於 `connect` 監聽器內同步 `clear()` 時已被上線喚醒之等待者,皆 0 ms 由 mqtt.js 以 `Error('client disconnecting')` reject,不懸置、不掛計時器;只有 `clear()` 時尚未上線者得 `'exceeded attemptNum'`.處置:文件依上線狀態分述,補 T-CW-11、13(修前即綠之行為保持案);**不改 `waitOnline` 先判 `online` 之順序**——先判 `bCleared` 會把該窗口之 reject 值由 `Error` 變為字串(reject 值變更,任務書禁止).
+- **帳本寫下之設計性主張要有可觀察之案**:規則帳本寫「中止在 `clear()` 當下同步執行,不待延後之 `run`」,外審指出新檔無案把關.該性質之可觀察結果是「`offline` 監聽器內呼叫 `clear()` 時,離線期間之等待者皆被 reject、計時器與監聽皆清、不再重連」(T-CW-12,修前紅);「同步／延後一個 microtask」本身外部不可觀察,不寫成須測之規則.
+- **讀碼審查者之「測試鑑別力」推論要以修前複本核實**:外審把 T-CW-04 判為「非鑑別新修正之案」(屬實,為行為保持),並依讀碼推論 T-CW-01~03、05~07 修前皆紅(屬實,與修前複本實跑之 7 failing 相符).mutcheck 存活之 `sWaiter.delete(abort)` 之可觀察點是被攔截之 `clearTimeout` 呼叫次數(已了結之等待者於 `clear()` 後不得再被清第二次),補於 T-CW-04.
+- **計時門檻類之案以負載試驗訂裕度**:子行程自然結束之門檻(RESULT 後 5000 ms、`clear()` 返回 3000 ms)對修前缺陷之 201000 ms 有 40 倍以上之餘裕;另以低於標準優先權之 CPU 燃燒行程(數量等於邏輯處理器數 8)佔滿全機,期間新檔連跑 6 次皆全綠(每次 7~8 秒).
