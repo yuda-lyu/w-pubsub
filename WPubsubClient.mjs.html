@@ -211,7 +211,7 @@ function errSubQos(topic, qos) {
  * 建立一個 MQTT 客戶端，支援持久連線、Token 驗證、自動重連、訂閱與發佈功能
  *
  * `subscribe`、`unsubscribe`、`publish` 於尚未上線（含斷線重連期間）呼叫時會等待上線：已上線則立即執行，否則於 `connect` 事件發生當下繼續（事件驅動，無輪詢延遲）；
- * 最久等待 201 秒，仍未上線則 reject 固定字串 `'exceeded attemptNum'`；`clear()` 後不再上線，故 `clear()` 當下仍在等待者，與 `clear()` 之後才呼叫而當時尚未上線者，皆立即 reject 同一字串（不再等到逾時，亦不使行程多活）；`clear()` 之後才呼叫而連線尚未關閉（仍為上線狀態）者，立即 reject 固定字串 `'client cleared'`。`clear()` 之後之呼叫一律先判定此點，不論引數是否有效。
+ * 最久等待 201 秒，仍未上線則 reject 固定字串 `'exceeded attemptNum'`；`clear()` 後不再上線，故 `clear()` 當下仍在等待者，與 `clear()` 之後才呼叫而當時尚未上線者，皆立即 reject 同一字串（不再等到逾時，亦不使行程多活）；`clear()` 之後才呼叫而連線尚未關閉（仍為上線狀態）者，立即 reject 固定字串 `'client cleared'`。`clear()` 之後之呼叫一律先判定此點，不論引數是否有效。讀取引數或序列化 msg 時（存取器、`toJSON` 內）呼叫 `clear()` 者，該次不論是否上線，亦不論引數是否有效、msg 是否超過大小上限，皆 reject `'client cleared'`、不送出。
  *
  * `publish` 之 topic 須為非空字串、不含萬用字元 `+` 或 `#`、UTF-8 長度不超過 65535 位元組，無效即於等待上線前 reject 固定字串
  * `'invalid topic: must be a non-empty string without + or # of at most 65535 bytes'`（mqtt.js 不檢查發布 topic，broker 拒收後會無限重送並使 `clear()` 永不返回）。
@@ -428,11 +428,14 @@ function WPubsubClient(opt = {}) {
     //ev
     let ev = evem()
 
+    //emitRaw, 本套件所建事件物件之emit, 供辨別使用端是否已覆寫(覆寫者自行取得事件之內容, 不需監聽器)
+    let emitRaw = ev.emit
+
     //waiters, 尚未了結之等待上線者{ wake, abort }: 上線時逐一wake, clear()時逐一abort; 不經對外之事件物件(使用端移除監聽器或自行派發事件皆不影響)
     let waiters = new Set()
 
-    //inner, 套件內部用之資訊與掛鉤(不屬公開介面): 實際之clientId; waitOnline、errMsgSize、deliver於下方定義後掛上; onOffline(斷線當下)、onSessionNone(重連而broker未保留session)、onMessage({ topic, message })由WPubsubClientComu掛上
-    let inner = { clientId, waiters, waitOnline: null, errMsgSize: null, deliver: null, onOffline: null, onSessionNone: null, onMessage: null }
+    //inner, 套件內部用之資訊與掛鉤(不屬公開介面): 實際之clientId; waitOnline、errMsgSize、deliver於下方定義後掛上; onSessionNone(重連而broker未保留session)、onMessage({ topic, message })由WPubsubClientComu掛上
+    let inner = { clientId, waiters, waitOnline: null, errMsgSize: null, deliver: null, onSessionNone: null, onMessage: null }
     clientInner.set(ev, inner)
 
     //emit, 對外事件一律由此派發(wsemi evEmit): 逐一呼叫監聽器, 一個監聽器同步拋錯或其回傳之Promise被reject, 不影響其後之監聽器與本套件其後之處理(收訊、重連、clear);
@@ -573,6 +576,12 @@ function WPubsubClient(opt = {}) {
 
         //topic, 只收非空字串、非空字串之陣列與{主題:{qos}}之一般物件(errTopicSub), 其後之超長與格式不正確者(errTopicStr)與qos(errSubQos)同; 無效者先於等上線reject, 不送出(mqtt.js會銷毀連線)
         let tp = snapTopic(topic)
+
+        //讀取topic時(存取器內)已呼叫clear()者, 同publish
+        if (bCleared) {
+            return Promise.reject(errClear)
+        }
+
         let msgBad = errTopicSub(tp) || errTopicStr(tp) || errSubQos(tp, qos)
         if (msgBad) {
             return Promise.reject(msgBad)
@@ -615,6 +624,12 @@ function WPubsubClient(opt = {}) {
 
         //topic, 只收非空字串或非空字串之陣列(errTopicUnsub), 其後之超長與格式不正確者同subscribe; 無效者先於等上線reject, 不送出(mqtt.js會銷毀連線)
         let tp = snapTopic(topic)
+
+        //讀取topic時(存取器內)已呼叫clear()者, 同publish
+        if (bCleared) {
+            return Promise.reject(errClear)
+        }
+
         let msgBad = errTopicUnsub(tp) || errTopicStr(tp)
         if (msgBad) {
             return Promise.reject(msgBad)
@@ -732,6 +747,11 @@ function WPubsubClient(opt = {}) {
         //先於等上線: 送出者為呼叫當下之內容(其後改寫msg不影響), 不可序列化者由JSON.stringify拋錯而立即reject
         let payload = encodeMsg(msg)
         // console.log('msg', msg)
+
+        //序列化msg時(存取器、toJSON)已呼叫clear()者, 先於大小之檢查與等上線(否則依大小與是否上線而得不同之拒絕值)
+        if (bCleared) {
+            return Promise.reject(errClear)
+        }
 
         //封包大小, 超過者不送出, 連線不中斷
         let msgBad = errMsgSize(topic, payload, qos)
@@ -922,8 +942,8 @@ function WPubsubClient(opt = {}) {
         if (inner.onMessage) { //服務調用之收訊, 先於對外事件
             inner.onMessage(m)
         }
-        //raw, message監聽器與處理函數各得一份位元組(就地改寫互不影響), 只於兩者並存時多複製一次
-        let bCopy = m.raw !== undefined &amp;&amp; funHandle !== null &amp;&amp; ev.listenerCount('message') > 0
+        //raw, message事件與處理函數各得一份位元組(就地改寫互不影響); 沒有人取得事件(無message監聽器且未覆寫emit)者不複製
+        let bCopy = m.raw !== undefined &amp;&amp; funHandle !== null &amp;&amp; (ev.emit !== emitRaw || ev.listenerCount('message') > 0)
         emit('message', bCopy ? { ...m, raw: m.raw.slice() } : { ...m })
     })
 
@@ -948,25 +968,17 @@ function WPubsubClient(opt = {}) {
         // ev.emit('error', simplifyError(err), err)
     })
 
-    //setOffline, 斷線當下(mqtt.js先派發offline再派發close)標記離線, 原為上線者通知一次(onOffline), 先於對外事件
-    let setOffline = () => {
-        if (online &amp;&amp; inner.onOffline) {
-            inner.onOffline()
-        }
-        online = false
-    }
-
     //offline, client判定已離線無法再與broker溝通時觸發
     client.on('offline', () => {
         // console.log(`client offline`, clientId)
-        setOffline()
+        online = false //mqtt.js先派發offline再派發close, 皆先標記離線再派發對外事件
         emitBeforeReconnect('offline')
     })
 
     //close
     client.on('close', () => {
         // console.log(`client close`, clientId)
-        setOffline()
+        online = false
         cancelDrop() //待斷之連線已結束
         emit('close')
     })
@@ -1071,7 +1083,7 @@ export default WPubsubClient
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Tue Dec 29 2026 18:53:38 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Thu Dec 31 2026 13:43:15 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>

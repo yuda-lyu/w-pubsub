@@ -144,8 +144,8 @@ let msgCleared = 'client cleared'
  * `'invalid result: must make a packet of at most opt.maxMessageBytes bytes'`、`'invalid reason: must make a packet of at most opt.maxMessageBytes bytes'`（以上由提供者回覆；末二者為回應之封包逾提供者之 `opt.maxMessageBytes`）、
  * `'no procFun listener'`、`'procFun timeout'`（以上兩者由提供者回覆，見上）、`'request timeout'`、`'client cleared'`、`'invalid response'`、`'connection lost'`；收件 topic 之訂閱或請求之發布失敗則 reject 該錯誤（訂閱失敗者不發布）。
  * `'invalid response'` 為有等待者之回應形狀不合法（`func` 非非空字串、`mode` 非 `output`，或 `output.state` 非 `success`／`error`；`mode:'input'` 之訊息會被忽略）。
- * `'connection lost'` 為斷線後重連而 broker 未保留本端之 session（未指定 clientId 者必然如此）時，斷線前仍在等待之請求：其回應可能已遺失，故不再等待；
- * 斷線期間才發出之請求不受影響。
+ * `'connection lost'` 為斷線後重連而 broker 未保留本端之 session（未指定 clientId 者必然如此）時，斷線前已送出而仍在等待回應之請求：其回應可能已遺失，故不再等待；
+ * 尚未送出之請求（含斷線期間才發出者，以及上線後隨即又斷線而未及送出者）不受影響，於再上線時送出一次。
  *
  * 請求預設 300000 毫秒逾時（可由建構 `opt.timeout` 或每次呼叫之 `optReq.timeout` 覆蓋，`0` 表不逾時）；
  * 逾時只代表呼叫端不再等待，**不取消**服務端之執行。
@@ -154,7 +154,7 @@ let msgCleared = 'client cleared'
  * `clear()` 會使等待中請求 reject `'client cleared'`，其後之呼叫亦立即以同字串 reject（先於引數之檢查，不論是否已斷線）。
  *
  * `optReq`：`timeout`（本次呼叫之逾時毫秒數，無效者改用建構值）；`onTrace`（本次呼叫之觀察回調 `(e) => {}`，`e` 為凍結之事件物件 `{ type, ... }`，
- * 依序為 `start`、`timeout`（僅逾時者）、`settle`，`timeout` 為 `0` 時不呼叫；其拋錯與回傳之 rejection 皆忽略）；
+ * 依序為 `start`、`timeout`（僅逾時者）、`settle`（`by` 為 `'timeout'` 即逾時，為 `'pm'` 即其他之了結，`ok` 為是否成功），`timeout` 為 `0` 時不呼叫；其拋錯與回傳之 rejection 皆忽略）；
  * `debug`、`funLog`（本次呼叫之無效值警告，同建構之同名選項）。
  *
  * @param {String} serviceName - 服務名稱, 不得以 wpubsub/ 開頭(否則拒絕建構)
@@ -230,7 +230,7 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
     // console.log('topics', topics)
     // console.log('kpTopic', kpTopic)
 
-    //waits, 等待中之請求: id → settle(ok, v), 該請求之單一了結點(見reqServiceFunc)
+    //waits, 等待中之請求: id → { job, settle(ok, v) }, settle為該請求之單一了結點(見reqServiceFunc)
     let waits = new Map()
 
     //bCleared
@@ -269,16 +269,11 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         return pmInbox
     }
 
-    //idsLost, 斷線時仍在等待之請求; 重連而broker未保留session(sessionPresent為false)者, 斷線期間發至收件topic之回應已不會送達,
-    //該等請求即reject 'connection lost'而不待逾時; broker保留session者(指定clientId)照常等待補收; 斷線期間才發出之請求(含於offline、close監聽器內呼叫者)不在其內
-    let idsLost = []
-    inner.onOffline = () => {
-        idsLost = [...waits.keys()]
-    }
+    //onSessionNone, 重連而broker未保留session(sessionPresent為false): 斷線期間發至收件topic之回應已不會送達, 斷線前已交給mqtt.js之請求即reject 'connection lost'而不待逾時
+    //尚未交出者(job.mid為null: 斷線期間才發出, 或上線被喚醒後隨即又斷線)不在其內, 於本次上線送出; broker保留session者(指定clientId)照常等待補收
     inner.onSessionNone = () => {
-        for (let id of idsLost) {
-            let settle = waits.get(id)
-            if (settle !== undefined) {
+        for (let { job, settle } of waits.values()) {
+            if (job.mid !== null) {
                 settle(false, 'connection lost')
             }
         }
@@ -528,17 +523,18 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
             throw new Error(`invalid id`)
         }
 
-        //settle, 先以id查等待者
-        let settle = waits.get(id)
+        //wait, 先以id查等待者
+        let wait = waits.get(id)
 
         //mode
         let mode = get(message, 'mode', '')
 
         //有等待者: mode為input者為自己請求之回送(不得reject自己), 其餘一律了結(不console回應內容、不throw)
-        if (settle !== undefined) {
+        if (wait !== undefined) {
             if (mode === 'input') {
                 return
             }
+            let { settle } = wait
             let func = get(message, 'func', '')
             let out = get(message, 'output', null)
             let state = get(out, 'state', '')
@@ -667,18 +663,25 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         //job, 本次請求與WPubsubClient共用之狀態(見clientInner)
         let job = { done: false, release: null, mid: null }
 
-        //settle, 本次請求之單一了結點(回應、逾時、connection lost、clear()、訂閱或發布失敗), 先到者為準
-        //了結之當下即同步標記(其後不再交給mqtt.js)、釋放等待上線之登記與計時器並移除等待者, 不待pmm之後續微任務; 不取消服務端執行, 不unsubscribe
-        //pmm之處理者(pmTimeout內之競賽, 或timeout為0時之呼叫端)皆於本函式同一次同步執行內掛上(其間無await), 而reject最早來自send之catch或message事件(皆晚於此), 故無須另掛空catch
-        let pmm = genPm()
-        let settle = (ok, v) => {
+        //end, 了結之當下即同步標記(其後不再交給mqtt.js)、釋放等待上線之登記與計時器並移除等待者, 不待pmm之後續微任務; 不取消服務端執行, 不unsubscribe; 回傳是否由本次了結(先到者為準)
+        let end = () => {
             if (job.done) {
-                return
+                return false
             }
             job.done = true
             waits.delete(id)
             if (job.release !== null) {
                 job.release()
+            }
+            return true
+        }
+
+        //settle, 本次請求之單一了結點(回應、connection lost、clear()、訂閱或發布失敗), 先到者為準; 逾時者由pmTimeout了結, 只經end標記(見trace)
+        //pmm之處理者(pmTimeout內之競賽, 或timeout為0時之呼叫端)皆於本函式同一次同步執行內掛上(其間無await), 而reject最早來自send之catch或message事件(皆晚於此), 故無須另掛空catch
+        let pmm = genPm()
+        let settle = (ok, v) => {
+            if (!end()) {
+                return
             }
             if (ok) {
                 pmm.resolve(v)
@@ -689,7 +692,7 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         }
 
         //須於發布前登記: 服務端之回應可能先於publish之確認(QoS 2之PUBCOMP)到達(負載下或服務端即為自己時), 若待發布確認後才登記, 該回應會被視為無等待者而丟棄, 請求將永不返回
-        waits.set(id, settle)
+        waits.set(id, { job, settle })
 
         //send
         let send = async() => {
@@ -704,18 +707,20 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
             await inner.deliver(topic, payload, 2, job)
         }
 
-        //timeout, 0代表不逾時(不包pmTimeout)
-        let trace = null
+        //timeout, 0代表不逾時(不包pmTimeout); 逾時者不了結pmm而由pmTimeout勝出(onTrace之settle事件之by為timeout), 其拒絕值改為固定字串
+        let p = pmm
         if (timeout > 0) {
-            trace = (e) => {
-                if (e &amp;&amp; e.type === 'timeout') {
-                    settle(false, 'request timeout') //先於pmTimeout自身之reject, 故呼叫端得固定字串
+            let bTimeout = false
+            let trace = (e) => {
+                if (e.type === 'timeout') {
+                    bTimeout = end() //先於使用端之onTrace
                 }
                 //回傳值交還wsemi: 使用端回調回傳之rejection由其忽略, 不致成為未處理之拒絕
                 return onTrace ? onTrace(e) : undefined
             }
+            p = pmTimeout(pmm, timeout, { onTrace: trace })
+                .catch((err) => Promise.reject(bTimeout ? 'request timeout' : err))
         }
-        let p = timeout > 0 ? pmTimeout(pmm, timeout, { onTrace: trace }) : pmm
 
         //send
         send().catch((err) => {
@@ -730,7 +735,7 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
     let clearOrigin = wpc.clear
     let clear = async() => {
         bCleared = true
-        for (let settle of [...waits.values()]) {
+        for (let { settle } of waits.values()) {
             settle(false, msgCleared)
         }
         for (let pmStop of sProcStop) {
@@ -762,7 +767,7 @@ export default WPubsubClientComu
 <br class="clear">
 
 <footer>
-    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Tue Dec 29 2026 18:53:38 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
+    Documentation generated by <a href="https://github.com/jsdoc3/jsdoc">JSDoc 4.0.5</a> on Thu Dec 31 2026 13:43:15 GMT+0800 (台北標準時間) using the <a href="https://github.com/clenemt/docdash">docdash</a> theme.
 </footer>
 
 <script>prettyPrint();</script>
