@@ -188,3 +188,11 @@
 | `protectDedupe` | 各來源最大計數之初值 0 → 1、-1(2 項) | aedes 之計數自 1 起(`++broker.counter`),第一筆之後最大值皆等於該計數 |
 | `protectDedupe` | 更新最大計數之 `>` → `>=` | 相等時為同值賦值 |
 | `protectDedupe` | 水位設為 `counter - 1` → `counter - 2` | aedes 之條件為[水位 < 計數],兩者皆成立,隨即把水位設為該計數 |
+
+#### 2027-01-02(待送資料沒有進度之連線、連線未獲接受之通知,改動行,不抽樣)
+
+- `src/WPubsubClient.mjs`、`src/WPubsubClientComu.mjs`(`api-client-unaccepted`、`api-opt`、`api-comu-opt`,15000,`--bail`):`killed 35/36 survived 1 timeout 0`.存活者等價:`transformWsUrl` 之 `o.path` → `''`,`opt.url` 不收路徑(R-OPT-05c),其值恆為 `/`,經網址正規化後相同.
+- `src/WPubsubServer.mjs`(`api-opt`、`api-server-limits`、`api-server-storage`):`killed 7/48 survived 37 timeout 4`,存活與逾時 41 項另以 `api-stall` 重跑,35 項轉被殺;其餘 6 項:
+  - 補案 4 項:預設 20000 → 19999(檢查每秒一次,須以晚 1 毫秒停住之另一連線分辨,T-STALL-11)、刪 `drainTimeout: 0` 與改為 -1(T-STALL-02 直接驗其值,傳送不足 60 秒者看不出)、提示之等級(T-STALL-16 改驗 `console.warn`).
+  - 多餘之碼 2 項:中斷前另接之空 `error` 監聽器.aedes 自建立連線起即監聽,結束時隨即接上空的監聽器,故移除.
+- `src/genStallGuard.mjs` 與 w-comor-mqtt 之同名檔為同一份,於該套件執行:`killed 274/291 survived 9 timeout 8`.存活 9 項等價(位址轉換之邊界值與未使用之初值),逾時 8 項為送出不結束,加次數上限後皆轉紅.

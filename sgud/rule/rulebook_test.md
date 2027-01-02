@@ -49,6 +49,8 @@
 | T-SESS-01~08 | 見 R-SESS-01(clean session、死 session 不排隊、持久 session 只留收件 topic、不補收、`'connection lost'`、有給 clientId 而 broker 遺失 session、未給 clientId 之提供者為 clean)、R-COMU-08(T-SESS-06:收件 topic 之訂閱被拒後重試) | `test/api-session.test.mjs` |
 | T-HM-01~24 | 見 R-HANDLE-01(`opt.handleMessage`:讀取與型別、依序處理、成功才確認、失敗重連重送、`clear()`、`WPubsubClientComu` 拒收、舊呼叫之確認、確認後刪除紀錄) | `test/api-handle-msg.test.mjs` |
 | T-CL-01~10 | 見 R-CLIENT-09(`clear()`:斷線後在途發布、等候期間斷線、已連線仍先送完、`offline`／`reconnect` 監聽器內呼叫不再重連、連線建立中、與 `handleMessage` 併用、等候訂閱確認期間斷線、中止清單不累積) | `test/api-clear.test.mjs` |
+| T-STALL-01~06、11~13、15、16、T-STALL-U01~U14 | 見 R-BROKER-15(不讀取者於時限後中斷、有進度者不中斷、大量資料未送完時其他用戶端照常收發、重連後補收、離線／接手／半關閉後無殘留待辦、選項、計時器、提示;判定之各情形) | `test/api-stall.test.mjs`、`test/unit-stall-guard.test.mjs` |
+| T-UNACC-01~05 | 見 R-CLIENT-14(未獲接受即中斷:每段一次、先於 `close`、上線後重新起算、已有其他錯誤者不另通知、服務調用之用戶端) | `test/api-client-unaccepted.test.mjs` |
 | T-SUBMAX-01~07、T-AUTHZ-01/02、T-VER-01 | 見 R-BROKER-06(訂閱上限與授權回呼)、R-BROKER-07(MQTT 版本) | `test/api-sub-limit.test.mjs` |
 | R-PERSIST-04、05 | broker 重啟後離線之 QoS 2 依序各一次補收;已送達未確認之 QoS 1(`handleMessage` 處理中)重啟後重送,確認後自持久化移除 | `test/api-persistence.test.mjs` |
 | T-RET-01~06 | 見 R-BROKER-08(`clear()` 時讀取未完、紀錄無法解碼、無監聽者亦不結束行程、兩種串流皆交出原錯誤、保留訊息照常送達)、R-BROKER-14(06:每個相符之過濾式各送一次) | `test/api-retained-error.test.mjs` |
@@ -106,16 +108,20 @@
 
 `api-will-sweep.test.mjs` 用 8789(T-SWEEP-04~06、09~12;01~03、07、08 之子行程 `tools/childSweep.mjs` 用 `listen(0)` 取得之埠、只綁 127.0.0.1),資料於 `test/_tmp/api-will-sweep/` 下各案一夾.
 
+`api-stall.test.mjs` 用 8790、`api-client-unaccepted.test.mjs` 用 8791(只綁 127.0.0.1;後者之對端為 `listen(0)` 取得之埠),資料於 `test/_tmp/` 下同名之夾;`unit-stall-guard.test.mjs` 不監聽固定埠、不寫檔.
+
 ### 改動範圍 → 測試檔
 
 | 改動 | 須跑 |
 |---|---|
 | `src/WPubsubServer.mjs`(broker、持久化、關閉、驗證) | 全部(`npm test`,約 35 秒) |
-| `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部;另 `api-comu-rpc.test.mjs`(R-CLIENT-03)、`api-pub-qos.test.mjs`(R-CLIENT-08)、`api-sub-arg.test.mjs`(R-CLIENT-07)、`api-unsub-arg.test.mjs`(R-CLIENT-06)、`api-handle-msg.test.mjs`(R-HANDLE-01)、`api-clear.test.mjs`(R-CLIENT-09)、`api-clear-waiters.test.mjs`(R-CLIENT-10) |
+| `src/WPubsubClient.mjs`(連線、訂閱、發布) | 全部;另 `api-comu-rpc.test.mjs`(R-CLIENT-03)、`api-pub-qos.test.mjs`(R-CLIENT-08)、`api-sub-arg.test.mjs`(R-CLIENT-07)、`api-unsub-arg.test.mjs`(R-CLIENT-06)、`api-handle-msg.test.mjs`(R-HANDLE-01)、`api-clear.test.mjs`(R-CLIENT-09)、`api-clear-waiters.test.mjs`(R-CLIENT-10)、`api-client-unaccepted.test.mjs`(R-CLIENT-14) |
 | `src/WPubsubClientComu.mjs` | `pubsub_comu.test.mjs`、`api-proto-key.test.mjs`、`api-comu.test.mjs`、`api-opt.test.mjs`、`api-comu-rpc.test.mjs`、`api-listener-isolation.test.mjs`、`api-comu-iso.test.mjs`、`api-session.test.mjs`、`api-handle-msg.test.mjs`(T-HM-13)、`api-clear-waiters.test.mjs`(T-CW-07、14)、`api-comu-wait.test.mjs`(R-COMU-09)、`api-comu-settled.test.mjs`(R-COMU-10)、`api-publish-guard.test.mjs`、`api-server-limits.test.mjs`(T-KNOWN) |
 | `test/tools/cutProxy.mjs`(使連線停在指定階段後中斷之轉送)、`test/tools/settledCell.mjs`(R-COMU-10 之時序格) | `api-comu-settled.test.mjs`、`api-qos2-resume.test.mjs`(`cutProxy.mjs` 之 `cutAt`) |
 | `test/tools/childClearExit.mjs` | `api-clear-waiters.test.mjs` |
 | `test/tools/mqttRaw.mjs`(手組 MQTT 封包之原始連線) | `api-server-limits.test.mjs`、`api-will-sweep.test.mjs`、`api-qos2-resume.test.mjs`、`api-comu-settled.test.mjs`(經 `cutProxy.mjs`)、`api-broker-drain.test.mjs` |
+| `src/genStallGuard.mjs`(2027-01-02 新)、`opt.stallTimeoutMs`、`cutStalled` | `unit-stall-guard.test.mjs`、`api-stall.test.mjs`,另跑 `api-broker-drain.test.mjs`、`api-server-limits.test.mjs`;時限與計時者連跑 20 次.判定用之平台資料另於 Linux 跑同二檔 |
+| `test/tools/stallClock.mjs`(假時鐘) | `unit-stall-guard.test.mjs`、`api-stall.test.mjs` |
 | `src/guardSubs.mjs`(2027-01-01 新) | 全部;先跑 `unit-guard-subs.test.mjs`、`api-broker-order.test.mjs` |
 | `test/tools/childDrain.mjs` | `api-broker-drain.test.mjs` |
 | `test/tools/childStorageCwd.mjs` | `api-server-storage.test.mjs` |

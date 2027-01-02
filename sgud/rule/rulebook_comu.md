@@ -42,7 +42,7 @@
   - 訊息依 topic 分派:收件 topic 上者只交 `procOutput`,其餘只交 `procInput`(R-COMU-07).
   - `serviceName` 不得以 `wpubsub/` 開頭(`prefixReserved`,區分大小寫):建構(`new WPubsubClientComu`)同步拋、`reqServiceFunc` reject,兩入口同一句 `invalid serviceName: must be a string not starting with wpubsub/`.`clientId` 須符合 `chkClientId`(R-OPT-02,建構即拒絕).
   - 收件 topic 之長度於入口保證:`chkClientId` 限 `clientId` ≤ 65523 位元組(`wpubsub/res/` 12 位元組＋65523＝65535),逾者建構即拒絕(2026-12-12 ps1082,主控裁示;兩建構子同一判定).`reqServiceFunc` 於任何副作用前只需以 `chkTopicPub` 檢驗請求 topic(R-COMU-07),不另檢收件 topic(1.0.101 於此處之 `chkTopicPub(inboxTopic)` 與 `replyTo` 之長度檢查,於入口限長後不可達而移除).
-  - **無相容層**:新舊版之提供者與呼叫端不互通(舊呼叫端之請求無 `replyTo`,新提供者記錄 `invalid replyTo`;舊提供者回覆至請求 topic,新呼叫端未訂閱而逾時).README〈Breaking changes (service call isolation and sessions)〉載明兩端須同版.
+  - **無相容層**:新舊版之提供者與呼叫端不互通(舊呼叫端之請求無 `replyTo`,新提供者記錄 `invalid replyTo`;舊提供者回覆至請求 topic,新呼叫端未訂閱而逾時).README〈Upgrading〉載明兩端須同版.
 - why:修前呼叫端訂閱請求 topic 以收回應,每個呼叫端皆收到其他呼叫端之請求(含 `input`)與回應(含結果),並使 broker 替每個持久 session 之呼叫端排隊他人之流量(死 session 無限成長,見 R-SESS-01).
 - **碰撞分析**(收件 topic 不與任何請求 topic 相同,依此規則成立):請求 topic 為 `<serviceName>:<func>`,只有 `serviceName` 以 `wpubsub/` 開頭才會以 `wpubsub/` 開頭,已被保留前綴擋下;收件 topic 恰 3 層(`clientId` 不含 `/`).反例(保留前綴之理由):`clientId` 可含 `:`,若允許 `serviceName` 為 `wpubsub/res/X`、`func` 為 `f`,其請求 topic `wpubsub/res/X:f` 即等於 `clientId` 為 `X:f` 者之收件 topic.一般發布／訂閱不受保留前綴限制(信任邊界,見下).
 - **信任邊界**(主控裁示 R6a,文件化而不實作):本規則只使「照本套件用法之呼叫端」彼此收不到;持 token 者仍可明確訂閱任何主題(含 `wpubsub/res/#`、`#`)讀取請求與回應,broker 端未做主題授權.需防持 token 者須待授權機制(state〈已知缺口〉).

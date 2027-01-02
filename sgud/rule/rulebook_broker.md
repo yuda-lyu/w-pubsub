@@ -41,10 +41,10 @@
 
 ### R-ARCH-06 收路徑之選項於建構當下定為絕對路徑(2027-01-01 新增,ps1583)
 
-- 規則:`storage` 檢測通過後、任何等待之前以 `path.resolve` 轉為絕對路徑,其後(`new Level`)只用該值;先檢測再轉(`path.resolve('')` 為目前工作目錄,先轉會使空字串通過檢測).拒絕建構之訊息不含值,亦不含轉換後之路徑.
+- 規則:`storage` 於任何等待之前以 `rd.strictPath(…, { abs: true })` 讀:先檢測(非空字串、不含 NUL 字元)再轉為絕對路徑,其後(`new Level`)只用該值;先檢測再轉(`path.resolve('')` 為目前工作目錄,先轉會使空字串通過檢測).預設值不經該函數轉換,故由呼叫處先以 `path.resolve('./_db')` 轉好.拒絕建構之訊息不含值,亦不含轉換後之路徑.
 - why:`level` 於建構之後才開庫,呼叫端於建構後切換工作目錄(`process.chdir`)者,資料庫即建於切換後之資料夾,該處已有同名資料庫者會被改寫.
 - 站點全集(對外入口收檔案或資料夾路徑者;2027-01-01 逐一查過):`WPubsubServer` 之 `opt.storage` 一處,**已套**.`WPubsubClient`、`WPubsubClientComu` 之選項與方法皆不收路徑(`url`、`topic` 不是檔案路徑).日後新增收路徑之入口須列入本條.
-- 盤點:Grep `= path\.resolve\(` 於 `src/`(須 1:`storage`;樣式含等號,避開註解內之同名字樣);Grep `new Level\(` 於 `src/`(須 1);Grep `from 'fs'` 與 `from 'path'` 於 `src/`(須 0 與 1).
+- 盤點:Grep `rd\.strictPath\('storage', path\.resolve\(` 於 `src/`(須 1,且同列含 `abs: true`);Grep `new Level\(` 於 `src/`(須 1);Grep `from 'fs'` 與 `from 'path'` 於 `src/`(須 0 與 1).
 - 測試:`test/api-server-storage.test.mjs` T-STORAGE-01(子行程 `test/tools/childStorageCwd.mjs` 於甲夾建構後立即切換到有同名資料夾之乙夾:相對、上層、絕對、未給各一案;資料庫在甲夾、訊息可讀回,乙夾逐位不變).空字串與非字串之拒絕見 `test/api-opt.test.mjs` R-OPT-02a.
 
 ### R-BROKER-05 連續發布之 QoS1/2 訊息不得因持久化寫入較慢而遺失;真正重複者仍須去重(2026-12-02 新增,依賴 aedes 之缺陷以套件內緩解處理;1.2.0、2.1.0、2.2.1 皆有)
@@ -54,7 +54,7 @@
 - 2.1.0 之重驗(2026-12-17 ps1280):移除 `protectDedupe`(只改 `./tmp/` 之複本)跑 `test/api-broker-order.test.mjs`——4 passing、2 failing(05a 之 QoS1 遺失 `DELAY-first`;05b 遺失多則),故緩解保留.
 - 2.2.1 之重驗(2027-01-01 ps1583,同法):移除 `protectDedupe`(保留 R-BROKER-14 之補正)者 7 passing、4 failing:05a-QoS1、05b、05f(有、未給 `clientId` 各一)轉紅,故緩解保留;只移除其中 `deliver0` 之包裝者各案之結果與未移除者相同(訂閱之派發一律經 `client.deliverQoS`,降為 QoS 0 者由其內部呼叫 `deliver0`),該包裝與「再呼叫」之旗標已移除.升級 aedes 時確認此前提:Grep `deliver0` 於 `node_modules/aedes/lib/`(2.2.1:`client.js` 之定義、`deliverQoS` 內一處、`client.publish` 一處〔本套件不用〕).
 - 處置(依主控原則 15,套件內處理):`src/WPubsubServer.mjs` `protectDedupe`/`preConnect`——以 aedes 公開之 `preConnect` 選項於連線最前(aedes 於 `registerClient` 之前即還原持久化訂閱,其派發函數於訂閱建立時即被取用)對每個 client 包裝 `deliverQoS`,改以「已派發之計數集合」精確去重:未見過之計數調整 aedes 內建水位使其放行,真正重複者調整水位使其丟棄(其餘處置仍由 aedes 執行);集合視窗 4096(超過 8192 筆時修剪),視窗外者不記錄(寧可重複不遺失);無 `brokerId` 者(保留訊息)不判定.依賴 aedes 內部欄位 `client.deliverQoS`/`duplicates`(不存在時不包裝,由下列測試轉紅).
-- 未採用:①整個停用去重(重疊訂閱會多送);②序列化 broker 發布流程以維持順序(慢訂閱者之背壓會阻塞全 broker 達 `drainTimeout`;retained 之 `storeRetained` 亦在計數指派之後,僅序列化持久化寫入仍不完整).
+- 未採用:①整個停用去重(重疊訂閱會多送);②序列化 broker 發布流程以維持順序(慢訂閱者之背壓會阻塞全 broker;retained 之 `storeRetained` 亦在計數指派之後,僅序列化持久化寫入仍不完整).
 - 盤點:Grep `preConnect` 於 `src/`(須 `createBroker` 傳入);Grep `duplicates` 於 `src/`(僅 `protectDedupe` 內).
 - 測試:`test/api-broker-order.test.mjs`(測試替身令持久化寫入變慢,以柵欄訊息判定有無遺失,不等時間):05a(QoS1、QoS2 各一:第 1 則延遲 300 ms,兩則皆收到)、05b(QoS1 連發 30 則,延遲依計數 0~160 ms 循環使相互超車,30 則各收到 1 次)、05c(重疊訂閱只送達 1 次)、05d(QoS0 降級給 QoS1 與 QoS0 訂閱者各 1 次)、05e(9000 則經重疊訂閱各 1 次,觸發集合修剪;去重集合之內容等於依[超過 8192 筆時只留最高計數起 4096 內者]算出者)、05f(在線:三個重疊過濾式 × QoS 0、1、2 之 27 種組合,發布 QoS 0、1、2 各 3 則且相互超車,每則恰 1 次;有、未給 `clientId` 各一案)、05g(離線後重連:同上之組合,QoS 1、2 每則各補收恰 1 次,排隊之紀錄清空).變異:移除緩解(等同修前)05a-QoS1、05b 紅;停用去重或讓重複放行 05c 紅;修剪條件錯誤或不修剪 05e 紅.
 - 因此 `test/api-proto-key.test.mjs` R-CLIENT-01 等不以「收到之總筆數」或「自己發布之回送」為同步點,逐項等待所斷言之訊息.
@@ -146,7 +146,7 @@
   - 每一來源之連線數不限制,由部署端(防火牆、反向代理)限制.
   - 伺服端送出者不受限,用戶端之收訊無對應之上限.
   - 用戶端之上限大於伺服器端者(或他方用戶端):超過伺服器端上限之 QoS 1、2 訊息於每次重連後由 mqtt.js 重送而使連線反覆中斷,該 `publish` 至 `clear()` 才以 `'client cleared'` reject;QoS 0 者遺失而 `publish` 仍 resolve(README 已載).兩端設成一致即不發生:本套件之用戶端於送出前以自己之 `opt.maxMessageBytes` 拒絕(R-CLIENT-12,2026-12-29).
-- 盤點:Grep `maxMessageBytes` 於 `src/WPubsubServer.mjs`(讀取與傳入 `createBroker` 各須有);Grep `guardPreAuth\(|releasePreAuth\(` 於該檔(定義外之呼叫各 1:前者緊接 `broker.handle(socket)` 之前,後者於 `acceptConnect` 之放行出口之前);Grep `broker\.handle\(` 於該檔(須 1).升級 aedes 時確認其收訊仍以 `conn.read(` 取資料,且 `maximumPacketSize` 於 MQTT 3.x 仍生效.
+- 盤點:Grep `maxMessageBytes` 於 `src/WPubsubServer.mjs`(讀取與傳入 `createBroker` 各須有);Grep `guardPreAuth\(|releasePreAuth\(` 於該檔(定義外之呼叫各 1:前者在 `broker.handle(socket)` 之前,其間只有 `stall.watch`〔R-BROKER-15〕,後者於 `acceptConnect` 之放行出口之前);Grep `broker\.handle\(` 於該檔(須 1).升級 aedes 時確認其收訊仍以 `conn.read(` 取資料,且 `maximumPacketSize` 於 MQTT 3.x 仍生效.
 - 測試:`test/api-server-limits.test.mjs` T-MAXMSG-01~05(預設與有效值、無效值拒絕建構、恰等於上限照收而多 1 位元組即中斷且不派發、解出宣告長度時即判定、CONNECT 亦受限)、T-PREAUTH-06~09(CONNACK 之前之封包:依序全部執行、四種被拒絕者一則都不執行、42 與 43 則、驗證進行中不再讀取)、T-PREAUTH-01~03(未通過驗證者超過固定上限即中斷〔有、無 `tokens`〕、最大之合法 CONNECT 可登入且通過後不受此限、錯誤 token 之回應不變).
 
 ### R-BROKER-12 伺服器端 `clear()`:只收尾一次、一步失敗仍做完其後各步、先等監聽有結果(2026-12-29 新增,ps1765)
@@ -183,6 +183,20 @@
 - 未採用:每次發布自資料庫掃描全部訂閱(發布之耗時隨訂閱總數增加);改寫原索引之內部欄位(私有欄位,無法自外部存取).
 - 盤點:Grep `guardSubs\(` 於 `src/WPubsubServer.mjs`(須 1,緊接 `aedesPersistenceLevel(db)` 之後);升級 `aedes-persistence-level` 時以拿掉該呼叫之複本跑 `test/api-broker-order.test.mjs`,14a、05f、05g 皆綠者即可移除.
 - 測試:`test/api-broker-order.test.mjs` R-BROKER-14a(取消較寬之過濾式後較窄者照常)、14b(重新啟動後 QoS 0 者不重送)、14c(同一次送出 CONNECT、SUBSCRIBE、PUBLISH,QoS 1、2 各 20 輪皆送達自己恰 1 次)、14d(重新啟動後重連並新增重疊之過濾式,兩者皆補收)、05f、05g;`test/unit-guard-subs.test.mjs` T-GSUB-01~11(500 次隨機變更與逐一比對者相同、欄位、開庫前之既有訂閱、同一過濾式 20 萬個用戶端、原方法失敗、索引不留用過之主題與用戶端、讀取與變更同時進行者與依序者相同、進行中即不再查得已取消者且變更不讀資料庫、當下即送出寫入而只有涉及同一過濾式者排隊、載入期間與載入失敗、寫入未完成者先等其結束才讀).
+
+### R-BROKER-15 待送之資料沒有進度之連線須中斷:`opt.stallTimeoutMs`(2027-01-02 新增)
+
+- 規則:
+  1. 待送給用戶端之資料連續 `opt.stallTimeoutMs` 毫秒沒有任何進度之連線即中斷;有進度者不論送多久皆不中斷.時限自最後一次進度起計,於其後一個檢查間隔(時限之五分之一,至多 1 秒)內中斷.以 `rd.strictInt` 讀:整數 1～2147483647(可為數字字串),未給／`undefined`／`null` 取 20000,給了而無效(含 `0`)即拒絕建構;沒有「不檢查」之值.
+  2. 進度由 `src/genStallGuard.mjs` 判定,作用於 TCP 連線:每次只交一塊(至多 65535 位元組)給 `net.Socket`,送完才交下一塊,送完一塊即為有進度;Linux 另以 `/proc/net/tcp`、`/proc/net/tcp6` 所載對端尚未確認之位元組數是否改變判定(一塊可等數十秒),讀不到者只用前者.不用 Node.js 之私有屬性;`bytesWritten` 含尚未送出者,不可用.
+  3. 資料之內容與次序不變;尚未送完者不逾一塊時,其後一次交來之資料不論多少皆先收下(`write()` 之回呼與 `drain` 於收下時發出),否則待不逾一塊才收下,不得改為全部送完才發出(由 `api-stall` T-STALL-06、`unit-stall-guard` T-STALL-U08、U10 釘住).
+  4. aedes 之 `drainTimeout` 給 0(關閉):其自第一次未排空起計到全部排空,不看進度,會中斷仍在收取者.
+  5. 中斷以 `socket.destroy(new Error('drain timeout'))` 為之,由 aedes 以 `client-error` 交出(訊息同 aedes 自身逾時者);該連線仍在送出之各則 QoS 1 另各有一次 `connection closed`(aedes 於連線關閉時之行為).指定 `clientId` 者重連後補收尚未確認之 QoS 1、2 訊息.
+  6. 檢查用之計時器全部連線共用一個,只在有資料等待送出時存在、不使行程無法結束,`clear()` 後為 0 個.
+  7. 中斷時於 `opt.debug` 為 `true` 者以固定訊息提示,每個行程一次(`reason` 為 `'stallTimeoutMs'`),不含用戶端之識別、主題與內容.
+- 預設值之依據(2027-01-02 於 Windows 與 Linux 實測):收取速度每秒 32 KB 以上者,單則 1 KB、100 KB、10 MB 於時限 15 秒與 20 秒皆不被中斷,10 秒者於 Linux 有被中斷者;每秒 16 KB 以下者於 20 秒可能被中斷,由使用端加大.
+- 盤點:Grep `stall\.` 於 `src/WPubsubServer.mjs` 之程式碼區 2 處(`watch`,先於 `broker.handle(socket)`;`clear()` 末之 `stop`);Grep `drainTimeout` 1 處;Grep `stallWarned` 3 處;Grep `bytesWritten|_handle|writeQueueSize` 於 `src/` 之程式碼區 0 處.`src/genStallGuard.mjs` 與 w-comor-mqtt 之同名檔為同一份,修改須兩者同改.
+- 測試:`test/api-stall.test.mjs`(T-STALL-01～06 行為,11～13、15、16 選項、計時器與提示)、`test/unit-stall-guard.test.mjs`(T-STALL-U01～U14).
 
 ### R-AUTH-02 未設驗證時,啟動須提示一次(2026-12-24 新增)
 

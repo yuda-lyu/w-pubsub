@@ -34,28 +34,6 @@ let keysOptComu = [...keysOptClient, 'timeout']
 let keysOptReq = ['timeout', 'onTrace', 'debug', 'funLog']
 
 
-//snapOptClient, 由rd(本層之opt讀取, 每鍵只讀一次之快照)組出交給WPubsubClient之opt: 只含其宣告之鍵且值與本層所讀者相同(兩層各讀一次者, 存取器兩次給不同值時兩層所用之設定不一, 如連線所用之token與遮罩所用者);
-//讀取拋錯者以同樣會拋錯之存取器表示, 由WPubsubClient依該鍵之規則處置(拒絕建構或改用預設); 未給者不列
-function snapOptClient(rd) {
-    let r = {}
-    for (let k of keysOptClient) {
-        let st = rd.status(k)
-        if (st === 'given') {
-            r[k] = rd.read(k)
-        }
-        else if (st === 'unreadable') {
-            Object.defineProperty(r, k, {
-                enumerable: true,
-                get: () => {
-                    throw new Error('unreadable')
-                },
-            })
-        }
-    }
-    return r
-}
-
-
 //msgProcNone, msgProcTimeout, 提供服務者之固定拒絕值: 沒有任何procFun監聽器; 逾opt.timeout仍未回覆pm
 let msgProcNone = 'no procFun listener'
 let msgProcTimeout = 'procFun timeout'
@@ -197,8 +175,9 @@ function WPubsubClientComu(serviceName, funcs, opt = {}) {
         throw new Error('invalid opt.handleMessage: must not be given to WPubsubClientComu')
     }
 
-    //wpc, 只轉交WPubsubClient宣告之鍵: 未宣告之鍵已於上方提示, 不重複提示
-    let wpc = new WPubsubClient(snapOptClient(rd))
+    //wpc, 只轉交WPubsubClient宣告之鍵(未宣告之鍵已於上方提示, 不重複提示), 值與本層所讀者為同一份(兩層各讀一次者, 存取器兩次給不同值時兩層所用之設定不一, 如連線所用之token與遮罩所用者);
+    //讀取拋錯之鍵於pick所回之物件亦為會拋錯之存取器, 由WPubsubClient依該鍵之規則處置(拒絕建構或改用預設)
+    let wpc = new WPubsubClient(rd.pick(keysOptClient))
 
     //inner, WPubsubClient之內部資訊(實際之clientId、等待上線、連線狀態與收訊之掛鉤), 不屬公開介面
     let inner = clientInner.get(wpc)

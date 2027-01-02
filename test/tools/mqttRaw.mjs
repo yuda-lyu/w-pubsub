@@ -30,9 +30,9 @@ function encPacket(first, body) {
 }
 
 
-//encConnect, CONNECT(clean session, keepalive為0); username與password未給者不帶該欄, will為{ topic, payload }
-function encConnect({ clientId, username, password, will }) {
-    let flags = 2
+//encConnect, CONNECT(keepalive為0); clean為false者保留session, username與password未給者不帶該欄, will為{ topic, payload }
+function encConnect({ clientId, username, password, will, clean = true }) {
+    let flags = clean ? 2 : 0
     let fields = [encField(clientId)]
     if (will) {
         flags |= 4

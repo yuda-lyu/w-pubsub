@@ -239,7 +239,7 @@ describe('api-server-limits', function() {
     let unknownOf = (tag, ...keys) => keys.map((key) => [`[${tag}] invalid opt.${key}: unknown option, ignored`, { fn: tag, reason: 'unknown', key }])
 
     //optsAll, 三個建構子各自宣告之全部鍵(值皆有效); 對照README與JSDoc
-    let optServerAll = (port) => ({ port, host, storage: newStorage(), tokens: [token], maxSubscriptions: 1000, maxMessageBytes: 104857600, debug: true })
+    let optServerAll = (port) => ({ port, host, storage: newStorage(), tokens: [token], maxSubscriptions: 1000, maxMessageBytes: 104857600, stallTimeoutMs: 20000, debug: true })
     let optClientAll = (port) => ({ url, port, token, clientId: 'lim-known', timeReconnect: 300, maxMessageBytes: 104857600, handleMessage: () => {}, debug: true })
 
     it('T-KNOWN-01: opt.debug為true時, 伺服端對未宣告之鍵(如拼錯之token)以固定訊息提示且照常啟動; 已宣告之鍵皆不提示', async function() {

@@ -7,8 +7,8 @@
 - 規則:opt 一律經 wsemi `getOptReader` 讀(須一般物件、只讀自有屬性、每鍵一次),全部檢測先於任何副作用(`new Level`、`listen`).`port`(監聽埠,`rd.strictInt` `{ use: 'port' }`)、`tokens`(安全:空陣列＝不驗證)、`storage`(持久化寫入目標)、`host`(R-OPT-06)、`maxSubscriptions`(R-BROKER-06)與 `maxMessageBytes`(R-BROKER-11)用嚴格讀取,給了而無效即同步 `throw`(非一般物件之 opt 亦拒).`tokens` 之元素由 `copyTokens`(wsemi `chkValues` 種類 `S1`)逐一驗(非空原始字串;稀疏位置不合;存取器元素不呼叫而拒),集合 `stTokens` 取檢測當下之副本,`authenticate` 之「是否驗證」(`stTokens.size === 0`)與查詢皆只用此副本,不得讀呼叫端之陣列.**不得**改回「讀不到／型別不對即當成未給」——預設 `[]` 代表全部放行(修前 `tokens: 'abc'`、`['']`、`[undefined]`、`123` 皆全部放行,實測).
 - 維持之行為(不得改變):`tokens` 未給、`undefined`、`null`、`[]` 皆允許所有連線(2026-12-24 起啟動時另提示一次,R-AUTH-02);建構時白名單為空者其後呼叫端改寫該陣列亦不影響.
 - 2026-12-04 收嚴:建構時非空者其後清空該陣列仍須驗證(修前 `tokens.length = 0` 即全部放行;外審指出,實測屬實).
-- 訊息(固定詞彙、不帶值):`invalid opt: must be a readable object`、`invalid opt.tokens: must be an array of non-empty strings`、`invalid opt.tokens[i]: must be a non-empty string`、`invalid opt.tokens[i]: must be a readable value`(存取器元素)、`invalid opt.tokens: must be a readable array`(`length` 不可信)、`invalid opt.storage: must be a non-empty string`、`invalid opt.tokens[i]: must be a well-formed string`(R-CLIENT-13).
-- 盤點(2026-12-29 重核):Grep `get\(opt` 於 `src/`(須 0);Grep `rd\.strict\(` 於 `src/`(須 9:server 3 處 `host`、`storage`、`tokens`;client 6 處 `url`、`token`×2、`clientId`×2〔第 2 次為字串格式之檢查,值取自同一快照〕、`handleMessage`);Grep `rd\.strictInt\(` 於 `src/`(須 5:兩處 `port`、兩處 `maxMessageBytes`、server `maxSubscriptions`);Grep `getOptReader\(` 於 `src/`(須 4:server 1、client 1、`WPubsubClientComu` 2(建構與每次呼叫)).
+- 訊息(固定詞彙、不帶值):`invalid opt: must be a readable object`、`invalid opt.tokens: must be an array of non-empty strings`、`invalid opt.tokens[i]: must be a non-empty string`、`invalid opt.tokens[i]: must be a readable value`(存取器元素)、`invalid opt.tokens: must be a readable array`(`length` 不可信)、`invalid opt.storage: must be a non-empty string`、`invalid opt.storage: must not contain a NUL character`、`invalid opt.tokens[i]: must be a well-formed string`(R-CLIENT-13).
+- 盤點(2027-01-02 重核):Grep `get\(opt` 於 `src/`(須 0);Grep `rd\.strict\(` 於 `src/`(須 8:server 2 處 `host`、`tokens`;client 6 處 `url`、`token`×2、`clientId`×2〔第 2 次為字串格式之檢查,值取自同一快照〕、`handleMessage`);Grep `rd\.strictPath\(` 於 `src/`(須 1:server `storage`);Grep `rd\.strictInt\(` 於 `src/`(須 6:兩處 `port`、兩處 `maxMessageBytes`、server `maxSubscriptions`、`stallTimeoutMs`);Grep `getOptReader\(` 於 `src/`(須 4:server 1、client 1、`WPubsubClientComu` 2(建構與每次呼叫)).
 - 站點:`src/WPubsubServer.mjs` `copyTokens`、`getOptReader`/`rd.strict` 段、`authenticate`.
 - 測試:`test/api-opt.test.mjs` R-OPT-01a(21 種無效 `tokens`,含不拋錯之存取器元素〔斷言呼叫 0 次〕)、01b(opt 非一般物件、`tokens` 存取器拋錯)、01c(未給/`undefined`/`null`/`[]` 放行)、01d(白名單)、01e(建構時 `[]` 其後改寫)、01f(建構時非空、其後清空)、02a(`storage`);無效案另斷言不開啟資料庫(攔 `Level.prototype.open`)、不監聽.
 
@@ -17,10 +17,11 @@
 | 入口 | 鍵 | 讀法 | 無效時 | 判定 |
 |---|---|---|---|---|
 | server | `tokens` | `rd.strict`＋`copyTokens` | 拒絕建構 | 安全相關(已套) |
-| server | `storage` | `rd.strict`,非空字串;檢測後轉為絕對路徑(R-ARCH-06) | 拒絕建構 | 寫入目標(已套) |
+| server | `storage` | `rd.strictPath`,`abs: true`:非空字串且不含 NUL 字元,檢測後轉為絕對路徑(R-ARCH-06) | 拒絕建構 | 寫入目標(已套) |
 | server | `port` | `rd.strictInt` `use:'port'` | 拒絕建構 | 決定服務開在何處(主控 2026-12-04 裁示,K3 例外;已套) |
 | server | `maxSubscriptions` | `rd.strictInt`,`min: 0`,預設 1000(可為數字字串) | 拒絕建構(`invalid opt.maxSubscriptions: must be a non-negative integer`);未給／`undefined`／`null` 取 1000,`0` 不限 | 已套(2026-12-17 ps1280,R-BROKER-06):安全相關(GHSA-7rcr-g932-x8pv),改預設或靜默改不限即失去防護 |
 | server | `maxMessageBytes` | `rd.strictInt`,`min: 1`、`max: 2147483647`,預設 104857600(可為數字字串) | 拒絕建構(`invalid opt.maxMessageBytes: must be an integer from 1 to 2147483647`);未給／`undefined`／`null` 取預設,無「不限」 | 已套(2026-12-24,R-BROKER-11):安全相關,靜默改預設會使使用端以為較小之上限已生效 |
+| server | `stallTimeoutMs` | `rd.strictInt`,`min: 1`、`max: 2147483647`,預設 20000(可為數字字串) | 拒絕建構(`invalid opt.stallTimeoutMs: must be an integer from 1 to 2147483647`);未給／`undefined`／`null` 取預設,無「不檢查」之值 | 已套(2027-01-02,R-BROKER-15):處置同本套件其他上限類選項 |
 | client | `url` | `rd.strict`＋`chkUrl`(R-OPT-04) | 拒絕建構 | 安全相關:憑證與訊息送往處;改預設會靜默改連 localhost(已套) |
 | client | `token` | `rd.strict`,字串且 UTF-8 ≤ 65535 位元組(`''` 有效;`isstr`＋`chkByteLen`) | 拒絕建構(`invalid opt.token: must be a string of at most 65535 bytes`,非字串與超長同一訊息、不含值) | 安全相關:憑證(已套);長度上限 2026-12-12 ps1091(R-CLIENT-05):`token` 進 CONNECT 封包之 username 欄,超長者無法編碼 |
 | client | `port` | `rd.strictInt` `use:'port'` | 拒絕建構 | 決定憑證送往何處(主控裁示;已套) |
@@ -32,7 +33,7 @@
 | server、client | `tokens` 各元素、`token`、`clientId` 之字串格式 | `chkWellFormed`(次於各鍵原有之檢查) | 拒絕建構(`… must be a well-formed string`) | 已套(2026-12-29,R-CLIENT-13) |
 | client | `timeReconnect` | `rd.int` 1~2147483647 | 改 2000 | 刻意不套:只影響重連間隔(超過上限者 Node 以 1 ms 重連,故設上限) |
 | server、client | `debug`、`funLog` | `getOptReader` 內建 | 視為未給 | 警告出口,固定詞彙不帶值;server 無寬鬆鍵,`debug` 只供未宣告鍵之提示(R-OPT-07),`funLog` 另為啟動提示之出口(R-AUTH-02) |
-| `WPubsubClientComu` | 入口以 `getOptReader` 取一次快照(每鍵只讀一次),`snapOptClient` 由快照組出只含 `keysOptClient` 之新物件交給 `WPubsubClient`;本層另由同一快照讀 `timeout`、`token` | `rd.int`(timeout,預設 300000)、`rd`(token,字串) | timeout 無效改預設;其餘由 `WPubsubClient` 依各鍵規則處置(讀取拋錯之鍵以同樣拋錯之存取器表示) | 已套(2026-12-29):兩層各讀一次者,存取器每次給不同值時,連線所用之 `token` 與遮罩所用者不同;`timeout` 為執行參數(K3) |
+| `WPubsubClientComu` | 入口以 `getOptReader` 取一次快照(每鍵只讀一次),`rd.pick(keysOptClient)` 由快照組出只含 `keysOptClient` 之新物件交給 `WPubsubClient`;本層另由同一快照讀 `timeout`、`token` | `rd.int`(timeout,預設 300000)、`rd`(token,字串) | timeout 無效改預設;其餘由 `WPubsubClient` 依各鍵規則處置(讀取拋錯之鍵以同樣拋錯之存取器表示) | 已套(2026-12-29):兩層各讀一次者,存取器每次給不同值時,連線所用之 `token` 與遮罩所用者不同;`timeout` 為執行參數(K3) |
 | `WPubsubClientComu` | `optReq`(第 4 參數) | `getOptReader` 讀 `timeout`、`onTrace` | timeout 無效改用建構值;onTrace 非函數視為未給 | 每次呼叫覆蓋建構 `opt.timeout` |
 | `WPubsubClientComu` | 建構 `serviceName`、`funcs`(位置參數,非 opt) | `isestr`/`isearr` | `'[empty]'`/`[]` | 刻意不套:設計為「允許只當 client 調用」,與驗證無關;唯 `serviceName` 以 `wpubsub/` 開頭者同步拋 `invalid serviceName: must be a string not starting with wpubsub/`(R-COMU-08,2026-12-11) |
 | `WPubsubClientComu` | `reqServiceFunc` 之 `serviceName`、`func`(必須參數,非 opt) | `isestr`＋不含 `+`／`#`;`serviceName` 另不得以 `wpubsub/` 開頭 | reject 固定訊息 | 已套(R-COMU-07、R-COMU-08):無效會使 topic 被 broker 拒收並無限重連;保留前綴者可組出他人之收件 topic |
@@ -40,15 +41,15 @@
 - 非一般物件之 `opt`(類別實例、原型帶設定、`Map` 等)自 2026-12-04 起於兩建構子一律拒絕(因各有 strict 鍵);修前以 `lodash get` 讀(含繼承屬性).
 - worker 版:引數經結構化複製傳入 worker(類別實例變一般物件而被接受、函數如 `funLog` 於主執行緒拋 `DataCloneError`);建構於 worker 內拋出時,主執行緒收 `error` 事件(訊息同上),其後呼叫以同一訊息 reject(實測,試建之 `w-pubsub-client.wk.umd.js`).
 - 測試:`test/api-opt.test.mjs` R-OPT-02b(server port 有效值與未給/null)、02c(client 寬鬆鍵之 `opt.debug` 警告、不帶值;2026-12-11 起寬鬆鍵只剩 `timeReconnect`)、T-OPT-CID-01(`clientId` 給了而無效之 13 種值、存取器拋錯、`WPubsubClientComu` 提供者與僅調用者各 1,皆同步拋 V19 訊息且不連線)、T-OPT-CID-02(未給／`undefined`／`null` 自動產生 `cl-` 開頭,有效者含 `:`、`-` 原樣使用)、T-OPT-CID-03(兩建構子:65523 位元組之 `clientId` 以原值連線、65524 位元組同步拋 V19 訊息且不連線)、`test/unit-chk-client-id.test.mjs` T-CID-01~03(`chkClientId` 單元:無效值、有效值、65523／65524 邊界之單與多位元組)、03a(client `url`/`token`;`token` 之拒絕訊息 2026-12-12 ps1091 起為 `invalid opt.token: must be a string of at most 65535 bytes`,長度上限之案見 `test/api-token-limit.test.mjs` T-TOKEN-01~04)、03b(client opt 非一般物件)、03c(client 有效值與 port 未給/null,以實際 TCP 連線目標驗)、03d(`timeReconnect` 上限)、04a/04b(兩建構子之無效 `port`,15 種)、05a~f(R-OPT-04).
-- 變異(30 項皆殺):`tokens`/`storage`/`url`/`token`/兩處 `port` 改寬鬆讀取、拿掉元素檢測或索引、拿掉埠範圍或 `timeReconnect` 上限、改 `timeReconnect` 預設、opt 先展開再讀、白名單判定恆真、是否驗證改讀呼叫端原陣列、檢測前開啟資料庫、`chkUrl` 各檢查逐項拿掉、不改寫 `ssl`/`tls`.
+- 變異(30 項皆殺):`tokens`/`storage`/`url`/`token`/兩處 `port` 改寬鬆讀取、拿掉元素檢測或索引、拿掉埠範圍或 `timeReconnect` 上限、改 `timeReconnect` 預設、opt 先展開再讀、白名單判定恆真、是否驗證改讀呼叫端原陣列、檢測前開啟資料庫、`chkUrl` 各檢查逐項拿掉、不改寫 `ssl`/`tls`(該改寫已於 2027-01-02 移除,R-OPT-04).
 
 ### R-OPT-04 client 之 `opt.url` 須恰為 `<協定>://<主機>`(2026-12-04,ps894b)
 
-- 規則:協定限 `mqtt`、`mqtts`、`tcp`、`ssl`、`tls`、`ws`、`wss`(不分大小寫);主機為名稱(含 Unicode 字母、數字、`.`、`-`、`_`)、IPv4 或 `[IPv6]`;不得帶帳密、埠、路徑(含尾端 `/`)、查詢、錨點、空白.檢查先於任何連線,訊息固定詞彙不回顯 url:`… must use one of the protocols …`、`… must not contain user info (use opt.token)`、`… must be <protocol>://<host> without port, path, query or hash (use opt.port)`.連線字串中 `ssl`/`tls` 改寫為 `mqtts`.
-- why(實測,mqtt 5.16.1,本套件以 `${url}:${port}` 組字串):不認得之協定(`ftp`、`http`、`wx`)靜默改明文 `mqtt`;`user:pass@` 覆蓋 `opt.token`;只夾帶埠者被忽略或變形(`ws://h:9001` 路徑成 `/:9001`);尾端 `/`、路徑、`?`、`#` 使 `opt.port` 失效,改連 url 內之埠、無者連 1883(ws 連 80);`?clientId=` 覆蓋 clientId;無 `//` 之 `'localhost'` 連往主機 `"<port>"`.瀏覽器版 mqtt.js 只認 `mqtts`、`wss` 為加密,`ssl://`、`tls://` 退回明文 `ws`(以其 `dist/mqtt.esm.js` 加 `manualConnect` 實測).
-- 協定清單依據:mqtt.js 於 Node 註冊 `ws`、`wss`、`mqtt`、`tcp`、`ssl`、`tls`、`mqtts`(`mqtt/build/lib/connect/index.js` `protocols`);小程式用之 `wx`、`ali` 系不收;`+unix` 與 `host:port` 組法不相容,不收.升 mqtt 時須重核此清單與瀏覽器版之安全協定清單.
-- 盤點:Grep `protocolsUrl|chkUrl\(url\)` 於 `src/WPubsubClient.mjs`(清單 1 處、呼叫 1 處且在 `rd.strict('url'` 之後、`mqtt.connect` 之前);Grep `urlBroker` 須含 `ssl|tls` 改寫.
-- 測試:R-OPT-05a(協定)、05b(帳密;訊息不含帳密)、05c(形式 18 種)、05d(有效寫法連往其主機與 `opt.port`)、05e(7 種協定各以其傳輸方式抵達本機收訊端:`mqtt`/`tcp` 送含 token 之 CONNECT、`mqtts`/`ssl`/`tls`/`wss` 送 TLS 交握、`ws` 送升級請求)、05f(`ssl`/`tls` 交給 mqtt 為 `mqtts`).
+- 規則:協定限 `mqtt`、`mqtts`、`tcp`、`ssl`、`tls`、`ws`、`wss`(不分大小寫);主機為名稱(含 Unicode 字母、數字、`.`、`-`、`_`)、IPv4 或 `[IPv6]`;不得帶帳密、埠、路徑(含尾端 `/`)、查詢、錨點、空白.檢查先於任何連線,訊息固定詞彙不回顯 url:`… must use one of the protocols …`、`… must not contain user info (use opt.token)`、`… must be <protocol>://<host> without port, path, query or hash (use opt.port)`.連線字串以 `${url}:${port}` 原樣交給 mqtt.js,不改寫協定(2027-01-02 起;原把 `ssl`/`tls` 改為 `mqtts`).主機為 `[IPv6]` 者另給 mqtt.js 之 `transformWsUrl`,由原主機組出 WebSocket 之網址:mqtt.js 取自網址之主機不帶方括號,用以組網址即無法解析;不經 WebSocket 者 mqtt.js 不呼叫它.
+- why(實測,mqtt 5.16.1,本套件以 `${url}:${port}` 組字串):不認得之協定(`ftp`、`http`、`wx`)靜默改明文 `mqtt`;`user:pass@` 覆蓋 `opt.token`;只夾帶埠者被忽略或變形(`ws://h:9001` 路徑成 `/:9001`);尾端 `/`、路徑、`?`、`#` 使 `opt.port` 失效,改連 url 內之埠、無者連 1883(ws 連 80);`?clientId=` 覆蓋 clientId;無 `//` 之 `'localhost'` 連往主機 `"<port>"`.mqtt 5.16.1 之瀏覽器版只認 `mqtts`、`wss` 為加密,`ssl://`、`tls://` 退回明文 `ws`,故當時改寫協定;5.18.1 之四種建置檔對 `mqtts`、`ssl`、`tls`(不分大小寫)、`wss` 皆以 `wss` 連線(2027-01-02 實跑),改寫已無作用而移除.
+- 協定清單依據:mqtt.js 於 Node 註冊 `ws`、`wss`、`mqtt`、`tcp`、`ssl`、`tls`、`mqtts`(`mqtt/build/lib/connect/index.js` `protocols`);小程式用之 `wx`、`ali` 系不收;`+unix` 與 `host:port` 組法不相容,不收.升 mqtt 時須重核此清單,瀏覽器版之安全協定清單由 R-OPT-05f 釘住(轉紅即須恢復改寫).
+- 盤點:Grep `protocolsUrl|chkUrl\(url\)` 於 `src/WPubsubClient.mjs`(清單 1 處、呼叫 1 處且在 `rd.strict('url'` 之後、`mqtt.connect` 之前);Grep `mqtt\.connect\(` 須 1;Grep `transformWsUrl` 於程式碼區須 2(定義、主機為 `[IPv6]` 者交給 mqtt.js).
+- 測試:R-OPT-05a(協定)、05b(帳密;訊息不含帳密)、05c(形式 18 種)、05d(有效寫法連往其主機與 `opt.port`)、05e(7 種協定各以其傳輸方式抵達本機收訊端:`mqtt`/`tcp` 送含 token 之 CONNECT、`mqtts`/`ssl`/`tls`/`wss` 送 TLS 交握、`ws` 送升級請求)、05f(已安裝之瀏覽器版各建置檔對 `mqtts`、`ssl`、`tls`、`wss` 皆以 `wss` 連線)、05g(主機為 `[IPv6]` 者 7 種協定各抵達該主機之 `opt.port`,`ws` 收到升級之 `GET`).
 - 範圍外:`ws` 路徑(如 `ws://host/mqtt`)不支援(修前路徑會被併上 `:port` 而變形);需要時另以新鍵設計.
 
 ### R-OPT-06 server 之 `opt.host`(監聽位址;2026-12-11 新增,ps927b,主控裁示 H1a)
@@ -71,8 +72,8 @@
 | `WPubsubClientComu` 建構 | `keysOptComu`(`keysOptClient` 加 `timeout`) | `src/WPubsubClientComu.mjs` |
 | `reqServiceFunc` 之 `optReq` | `keysOptReq` | `src/WPubsubClientComu.mjs` |
 
-- 轉交時不重複提示:`WPubsubClientComu` 只把 `WPubsubClient` 宣告之鍵(`snapOptClient`)交給它,`timeout` 與未宣告之鍵不在其內,故後者不會再提示(2026-12-29 起;原以套件內部之 `optForwarded` 登記轉交之物件,已移除).同一物件其後直接交給 `WPubsubClient` 者照常提示.
-- 盤點:Grep `getOptReader\(` 於 `src/`(4 處呼叫皆須帶 `known`);Grep `new WPubsubClient\(snapOptClient\(rd\)\)` 於 `src/WPubsubClientComu.mjs`(須 1);Grep `optForwarded` 於 `src/`(須 0).
+- 轉交時不重複提示:`WPubsubClientComu` 只把 `WPubsubClient` 宣告之鍵(`rd.pick(keysOptClient)`)交給它,`timeout` 與未宣告之鍵不在其內,故後者不會再提示(2026-12-29 起;原以套件內部之 `optForwarded` 登記轉交之物件,已移除).同一物件其後直接交給 `WPubsubClient` 者照常提示.
+- 盤點:Grep `getOptReader\(` 於 `src/`(4 處呼叫皆須帶 `known`);Grep `new WPubsubClient\(rd\.pick\(keysOptClient\)\)` 於 `src/WPubsubClientComu.mjs`(須 1);Grep `optForwarded` 於 `src/`(須 0).
 - 測試:`test/api-server-limits.test.mjs` T-KNOWN-01~04(四個入口之未宣告鍵各提示一次、宣告之鍵皆不提示、未給 `debug` 不提示、轉交不重複);快照見 `test/api-comu-opt.test.mjs` T-COPT-01(每鍵只讀一次,存取器可列舉與否)、02(連線與遮罩用同一份 `token`)、03(讀取拋錯之鍵)、04(`opt` 非一般物件).
 
 ### R-LOG-01 console 之輸出不含連線憑證

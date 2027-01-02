@@ -2,6 +2,8 @@ import assert from 'assert'
 import fs from 'fs'
 import net from 'net'
 import util from 'util'
+import vm from 'vm'
+import { createRequire } from 'module'
 import mqtt from 'mqtt'
 import { Level } from 'level'
 import getOptReader from 'wsemi/src/getOptReader.mjs'
@@ -166,8 +168,8 @@ describe('api-opt', function() {
         return err
     }
 
-    //startRawServer, 只收每條連線之第一段資料即中斷(供辨識client實際使用之傳輸), next()回傳下一段資料
-    let startRawServer = () => {
+    //startRawServer, 於host監聽, 只收每條連線之第一段資料即中斷(供辨識client實際使用之傳輸), next()回傳下一段資料
+    let startRawServer = (host = '127.0.0.1') => {
         return new Promise((resolve) => {
             let queue = []
             let waiters = []
@@ -195,7 +197,7 @@ describe('api-opt', function() {
                     })
                 })
             }
-            srv.listen(0, '127.0.0.1', () => {
+            srv.listen(0, host, () => {
                 let close = () => {
                     return new Promise((resolve) => srv.close(resolve))
                 }
@@ -460,6 +462,7 @@ describe('api-opt', function() {
         for (let [label, storage] of cases) {
             await expectServerRejected({ port, storage, tokens: ['a'] }, m, `storage=${label}`)
         }
+        await expectServerRejected({ port, storage: `${newStorage()}\u0000x`, tokens: ['a'] }, 'invalid opt.storage: must not contain a NUL character', 'storage=含NUL字元')
     })
 
     it('R-OPT-02b: server之opt.port有效值(整數1~65535, 含數字字串)照用, 未給或null取預設8080', async function() {
@@ -828,19 +831,52 @@ describe('api-opt', function() {
         }
     })
 
-    it('R-OPT-05f: ssl與tls以mqtts交給mqtt.js(瀏覽器版mqtt.js只認mqtts與wss為加密, ssl、tls會退回明文ws)', async function() {
-        let deadPort = await getFreePort()
-        for (let url of ['ssl://127.0.0.1', 'SSL://127.0.0.1', 'tls://127.0.0.1', 'mqtts://127.0.0.1']) {
-            let spy = spyMethod(mqtt.MqttClient.prototype, 'connect', (self) => self.options.protocol)
-            try {
-                let wpc = new WPubsubClient({ url, port: deadPort })
+    it('R-OPT-05f: 瀏覽器版mqtt.js對mqtts、ssl、tls、wss皆以wss連線, 其餘以ws(已安裝之各建置檔; WebSocket為只記錄之替身)', async function() {
+        let require = createRequire(import.meta.url)
+        for (let name of ['mqtt', 'mqtt.min']) {
+            let urls = []
+            function FakeWebSocket(url) {
+                urls.push(url)
+                this.addEventListener = this.removeEventListener = this.close = this.send = () => {}
+            }
+
+            //於只有瀏覽器所具全域變數之環境載入
+            let g = { console, setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask, TextEncoder, TextDecoder, URL, URLSearchParams, AbortController, AbortSignal, Event, EventTarget, performance, crypto, Uint8Array, ArrayBuffer, Blob, WebSocket: FakeWebSocket, navigator: { userAgent: '' }, location: { protocol: 'https:', hostname: 'h' }, document: {} }
+            g.window = g
+            g.self = g
+            vm.runInContext(fs.readFileSync(require.resolve(`mqtt/dist/${name}`), 'utf8'), vm.createContext(g))
+            for (let [protocol, want] of [['mqtt', 'ws'], ['tcp', 'ws'], ['ws', 'ws'], ['mqtts', 'wss'], ['ssl', 'wss'], ['SSL', 'wss'], ['tls', 'wss'], ['wss', 'wss']]) {
+                urls.length = 0
+                let c = g.mqtt.connect(`${protocol}://h.invalid:8883`, { reconnectPeriod: 0, connectTimeout: 1000 })
+                c.on('error', () => {})
+                c.end(true)
+                assert.strict.deepStrictEqual(urls, [`${want}://h.invalid:8883/`], `${name} ${protocol}`)
+            }
+        }
+    })
+
+    it('R-OPT-05g: 主機為[IPv6]者, 各協定皆以其傳輸方式連往該主機之opt.port; ws之升級請求帶方括號之主機', async function() {
+        let raw = await startRawServer('::1')
+        try {
+            for (let [protocol, chk] of [
+                ['ws', (d) => d.toString().startsWith('GET / HTTP/1.1\r\n') && d.toString().includes(`\r\nHost: [::1]:${raw.port}\r\n`)],
+                ['wss', (d) => d[0] === 0x16],
+                ['mqtt', (d) => d[0] === 0x10 && d.includes('tk-v6')],
+                ['mqtts', (d) => d[0] === 0x16],
+            ]) {
+                let wpc = new WPubsubClient({ url: `${protocol}://[::1]`, port: raw.port, token: 'tk-v6', clientId: `opt-v6-${protocol}`, timeReconnect: 60000 })
                 wpc.on('error', () => {})
-                await Promise.race([wpc.clear(), sleepGuard(3000)])
+                try {
+                    let d = await raw.next(protocol)
+                    assert.ok(chk(d), `${protocol}: 實得${d.subarray(0, 200).toString('latin1')}`)
+                }
+                finally {
+                    await Promise.race([wpc.clear(), sleepGuard(3000)])
+                }
             }
-            finally {
-                spy.restore()
-            }
-            assert.strict.equal(spy.calls[0], 'mqtts', `url=${url}`)
+        }
+        finally {
+            await raw.close()
         }
     })
 

@@ -13,6 +13,13 @@
 - 站點:`src/WPubsubClient.mjs` 之 `waiters`、`timeWaitOnline`、`waitOnline`、`client.on('connect')`(喚醒)與三個呼叫點.
 - 測試:`test/api-client-online.test.mjs`——02a(connect 前呼叫三種操作,假時鐘凍結 `setInterval` 不 tick 仍於 connect 後完成;修前紅=逾時懸置)、02b(已 online 不掛監聽)、02c(三種操作各 2 個並行等待者全部喚醒且仍可收訊)、02d(完成後內部監聽歸零、使用者 `connect` 監聽數不變、逾時計時器皆已清除)、02e(逾時語意:200999 ms 仍等待、201000 ms reject `'exceeded attemptNum'`;**修前亦綠**,證語意不變)、02h(逾時前監聽仍在、逾時後移除,三種操作)、02f(斷線重連期間呼叫須待重連成功;修前亦綠)、02i(斷線期間每個呼叫一個監聽、重連後歸零)、02g(移除全部 `connect` 監聽器後等待者仍完成).白箱處為 `test/tools/pubsubTestHelper.mjs` 之 `countWaiters`(讀 `clientInner` 內之 `waiters`,晚於 1.0.118 起;下列變異之敘述為原以內部事件監聽實作時所記,「監聽」即今之登記).變異(`./tmp` 鏡像,M1~M11 皆轉紅,M12 為等價):刪除已 online 之立即返回→02b、02c 紅;只讓第一個等待者掛監聽或只喚醒第一個→02c、02d、02f、02h、02i 紅;喚醒後不移除監聽→02c、02d、02i 紅;喚醒後不清計時器→僅 02d 紅;逾時字串、上限 ±1 週期→02e、02h 紅;逾時不移除監聽→僅 02h 紅;等待者改掛對外 `connect`→02g 等紅;不發內部事件→02a 等紅;M12(喚醒後 `removeAllListeners`)等價(各監聽器已於喚醒時自行移除).
 
+### R-CLIENT-14 未獲接受即中斷之連線須以 `error` 事件通知(2027-01-02 新增;用語同 `w-comor-mqtt` 與 `w-comor-websocket`)
+
+- 規則:連線關閉時,該次連線未曾上線(`connect`)亦未收到 mqtt.js 之錯誤者,為未獲接受即中斷(對端接受 TCP 連線後隨即關閉、WebSocket 握手被反向代理拒絕、伺服端未回應即中斷〔含驗證逾時〕);於每一段連不上之期間以 `Error('connection is closed before it is accepted, will reconnect')` 經 `error` 事件通知一次,先於該次之 `close` 事件,其後照常重連;上線後重新起算.已有其他錯誤者(連線被拒、token 不符)不另通知;上線後才中斷者不通知;`clear()` 之後不通知.
+- why:mqtt.js 只交出帶 `code` 之串流錯誤,此類中斷只有 `close`,使用端無從分辨「連不上」與「斷線」.
+- 盤點:Grep `bUnaccepted` 於 `src/WPubsubClient.mjs` 須 4 處(宣告、上線時重設、判定、設定);Grep `bAnswered` 須 5 處(宣告、上線、收到錯誤、判定、關閉後重設).升 mqtt 時重核 `build/lib/client.js` 之 `streamErrorHandler`.
+- 測試:`test/api-client-unaccepted.test.mjs`(埠 8791)T-UNACC-01~05.
+
 ### R-CLIENT-09 `clear()` 之完成不依賴連線存活,且其後不再重連(2026-12-17 新增,ps1280;承接 ps1282a 外審所指之兩個既有缺陷)
 
 - 規則:

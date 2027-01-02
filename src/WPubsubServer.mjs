@@ -12,12 +12,17 @@ import cstr from 'wsemi/src/cstr.mjs'
 import evem from 'wsemi/src/evem.mjs'
 import evEmit from 'wsemi/src/evEmit.mjs'
 import chkWellFormed from './chkWellFormed.mjs'
+import genStallGuard from './genStallGuard.mjs'
 import guardSubs from './guardSubs.mjs'
 import { decodeMsg } from './msgPayload.mjs'
 
 
 //keysOpt, 本函數宣告之opt鍵(opt.debug為true時, 其餘之鍵以固定訊息提示)
-let keysOpt = ['port', 'host', 'storage', 'tokens', 'maxSubscriptions', 'maxMessageBytes', 'debug', 'funLog']
+let keysOpt = ['port', 'host', 'storage', 'tokens', 'maxSubscriptions', 'maxMessageBytes', 'stallTimeoutMs', 'debug', 'funLog']
+
+
+//stallWarned, 沒有進度之連線被中斷之警告是否已輸出(每個行程一次)
+let stallWarned = false
 
 
 //maxPreAuthBytes, 通過驗證前每一連線可收取之位元組數上限(固定, 不設選項): 五個欄位(clientId、遺囑主題、遺囑內容、username、password)皆達65535位元組之CONNECT共327,699位元組, 不會誤拒合法之連線
@@ -74,6 +79,8 @@ function errWillTopic(topic, maxTopicLevels) {
  * 並以'client-error'通知(訊息為'packet too large'; 連線封包因尚無clientId而不通知). 此上限適用於每一種封包, 含帶token之連線封包(CONNECT): 須大於token與clientId(及遺囑)所占之大小, 否則全部用戶端皆連不上. 伺服端送出者不受此限.
  * 被中斷之用戶端於重連後會重送尚未確認之QoS 1、2訊息, 超過上限之訊息因而使連線反覆中斷, 直到該用戶端clear(): 上限須大於用戶端會送出之最大訊息; 本套件之用戶端以其同名選項(預設相同)於送出前即拒絕, 改動本選項者用戶端須一併改為相同之值.
  * 通過驗證前, 每一連線至多收取524288位元組(固定): 超過即中斷該連線, 不回覆任何封包, 亦不進行驗證.
+ * 待送給用戶端之資料連續opt.stallTimeoutMs毫秒(預設20000)沒有任何進度之連線會被中斷, 並以'client-error'通知(訊息為'drain timeout'); 有進度者不論送多久皆不中斷.
+ * 用戶端自行重連; 指定clientId者, 尚未確認之QoS 1、2訊息於重連後補收.
  * 每一來源之連線數不設上限, 由部署端(防火牆、反向代理)限制.
  *
  * 未給opt.tokens(或為空陣列)者允許所有連線, 並於開始監聽前固定輸出一次警告(不受opt.debug控制): opt.funLog為函數者以(標籤, { fn, reason: 'noAuthenticate' })交給它, 否則console.warn.
@@ -82,19 +89,20 @@ function errWillTopic(topic, maxTopicLevels) {
  * 有'error'監聽者時, 拋出值以{ fun: 'listener', name, msg, args }交給它; 否則只以console.error輸出安全摘要{ errType, errCode }(不含訊息).
  *
  * opt須為一般物件(原型為Object.prototype或null), 只讀其自有屬性.
- * 各鍵(監聽埠opt.port、監聽位址opt.host、寫入目標opt.storage、安全相關opt.tokens、opt.maxSubscriptions與opt.maxMessageBytes)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於開啟資料庫與監聽.
+ * 各鍵(監聽埠opt.port、監聽位址opt.host、寫入目標opt.storage、安全相關opt.tokens、opt.maxSubscriptions、opt.maxMessageBytes與opt.stallTimeoutMs)給了而無效, 或opt本身非一般物件, 建構即同步拋出Error, 先於開啟資料庫與監聽.
  * 'server-listen'事件之內容為{ port, address }, address為實際之監聽位址(net.Server之address(): { address, family, port }).
  *
  * @param {Object} [opt={}] - 設定參數物件
  * @param {Number|String} [opt.port=8080] - 要監聽的 TCP 連接埠, 整數1~65535(可為數字字串), 給了而無效即拒絕建構
  * @param {String} [opt.host] - 監聽位址(如'127.0.0.1'只接受本機連線), 非空字串, 給了而無效即拒絕建構; 未給(undefined、null)則監聽全部介面; 位址不存在於本機時以'server-error'事件通知
- * @param {String} [opt.storage='./_db'] - 持久化資料儲存目錄 (LevelDB 路徑), 非空字串, 給了而無效即拒絕建構; 相對路徑以建構當下之工作目錄定為絕對路徑, 其後切換工作目錄不影響
+ * @param {String} [opt.storage='./_db'] - 持久化資料儲存目錄 (LevelDB 路徑), 非空字串且不含NUL字元, 給了而無效即拒絕建構; 相對路徑以建構當下之工作目錄定為絕對路徑, 其後切換工作目錄不影響
  * @param {Array} [opt.tokens=[]] - 可接受的連線 token 列表(非空字串之陣列)；未給或空陣列則允許所有連線(啟動時固定輸出一次警告)；給了而非非空字串之陣列(如字串、['']、[undefined])或其元素格式不正確(含未配對之代理碼元)即拒絕建構；白名單與是否驗證於建構時定案, 其後改寫該陣列不影響
  * @param {Number|String} [opt.maxSubscriptions=1000] - 每一連線可訂閱之相異topic filter數上限, 非負整數(可為數字字串), 0為不限, 給了而無效即拒絕建構; WPubsubClientComu之每一連線訂閱數為funcs之數目加1(收件topic)
  * @param {Number|String} [opt.maxMessageBytes=104857600] - 用戶端送來之單一MQTT封包大小上限(位元組, 含固定標頭), 整數1~2147483647(可為數字字串), 給了而無效即拒絕建構; 亦適用於帶token之連線封包, 須大於token與clientId所占之大小
- * @param {Boolean} [opt.debug=false] - 是否提示未宣告之選項鍵(如拼錯之鍵名), 每個鍵每行程提示一次
+ * @param {Number|String} [opt.stallTimeoutMs=20000] - 待送給用戶端之資料沒有任何進度之時限(毫秒), 整數1~2147483647(可為數字字串), 給了而無效即拒絕建構; 連續達此時限沒有進度之連線會被中斷, 有進度者不中斷; 連線速度低於約每秒32KB者宜加大
+ * @param {Boolean} [opt.debug=false] - 是否提示未宣告之選項鍵(如拼錯之鍵名), 每個鍵每行程提示一次; 連線因opt.stallTimeoutMs被中斷時亦提示, 每行程一次
  * @param {Function} [opt.funLog] - 提示與啟動警告之輸出函數 `(msg, info) => {}`, 未給則用console.warn; 其拋錯不影響啟動
- * @throws {Error} opt本身非一般物件、opt.port、opt.host、opt.storage、opt.tokens、opt.maxSubscriptions或opt.maxMessageBytes給了而無效
+ * @throws {Error} opt本身非一般物件、opt.port、opt.host、opt.storage、opt.tokens、opt.maxSubscriptions、opt.maxMessageBytes或opt.stallTimeoutMs給了而無效
  * @returns {Object} - 傳回一個具有 `clear` 方法的事件物件(以 `on()` 監聽上列事件), `clear()` 依序關閉broker、server與LevelDB並回傳Promise(重複呼叫回傳同一個)
  * @example
  *
@@ -181,9 +189,9 @@ function WPubsubServer(opt = {}) {
     //host, 監聽位址, 給了而非非空字串即拒絕建構(改用預設會使服務開在全部介面); 未給則監聽全部介面
     let host = rd.strict('host', '', isestr, 'a non-empty string')
 
-    //storage, 寫入目標, 給了而非非空字串即拒絕建構(改用預設會使持久化資料靜默寫往他處)
-    //level於建構之後才開庫, 故檢測後即轉為絕對路徑, 其後只用該值(建構後呼叫端切換工作目錄不影響); 須先檢測再轉, path.resolve('')為目前工作目錄
-    let storage = path.resolve(rd.strict('storage', './_db', isestr, 'a non-empty string')) //LevelDB路徑
+    //storage, 寫入目標, 給了而非非空字串或含NUL字元即拒絕建構(改用預設會使持久化資料靜默寫往他處)
+    //level於建構之後才開庫, 故檢測後即轉為絕對路徑(abs; 預設值不轉換, 由此處先轉), 其後只用該值(建構後呼叫端切換工作目錄不影響)
+    let storage = rd.strictPath('storage', path.resolve('./_db'), { abs: true }) //LevelDB路徑
 
     //tokens, 安全相關: 空陣列代表不驗證、全部放行, 故給了而非「非空字串之陣列」即拒絕建構, 不得改用預設
     //可用的合法 Token 列表取檢測當下之副本, 是否驗證與查詢皆只用此副本(建構後呼叫端改寫其陣列不影響)
@@ -196,7 +204,10 @@ function WPubsubServer(opt = {}) {
     //maxMessageBytes, 用戶端送來之單一封包大小上限(aedes之maximumPacketSize, 以線上大小計, 於固定標頭解出宣告長度時即判定, 不待收完); 安全相關, 給了而無效即拒絕建構
     let maxMessageBytes = rd.strictInt('maxMessageBytes', 104857600, { min: 1, max: 2147483647 }, 'an integer from 1 to 2147483647')
 
-    //diag, 啟動提示之出口: opt.funLog為函數者交給它, 否則console.warn; funLog拋錯或回傳被reject皆不影響啟動
+    //stallTimeoutMs, 待送之資料沒有進度之時限(毫秒), 給了而無效即拒絕建構; 沒有「不檢查」之值
+    let stallTimeoutMs = rd.strictInt('stallTimeoutMs', 20000, { min: 1, max: 2147483647 }, 'an integer from 1 to 2147483647')
+
+    //diag, 提示之出口: opt.funLog為函數者交給它, 否則console.warn; funLog拋錯或回傳被reject皆不影響啟動
     let diag = getDiag({ funLog: rd.read('funLog') }, { safeKeys: ['fn', 'reason'] })
 
     //ev
@@ -501,6 +512,7 @@ function WPubsubServer(opt = {}) {
             preConnect,
             maxSubscriptions,
             maximumPacketSize: maxMessageBytes,
+            drainTimeout: 0, //aedes自第一次未排空起計至全部排空, 送得慢而有進度者亦會逾時, 故關閉而改由stall判定
         })
 
         //遺囑清理之守門
@@ -563,6 +575,18 @@ function WPubsubServer(opt = {}) {
     //sSocket, 開啟中之連線, 供broker關閉失敗時中斷(broker未能關閉其連線者, server.close()會一直等待連線結束)
     let sSocket = new Set()
 
+    //stall, 各連線之送出進度檢查
+    let stall = genStallGuard(stallTimeoutMs)
+
+    //cutStalled, 中斷待送之資料逾時限沒有進度之連線, 由aedes之client交出錯誤('client-error'); 提示為固定詞彙, 不含用戶端之識別與訊息內容
+    let cutStalled = (socket) => {
+        if (rd.debug && !stallWarned) {
+            stallWarned = true
+            diag(`[${tag}] a connection is closed, no data could be sent to it within opt.stallTimeoutMs`, { fn: tag, reason: 'stallTimeoutMs' }, undefined, 'warn')
+        }
+        socket.destroy(new Error('drain timeout'))
+    }
+
     //server, 與0.x相同於建構時立即監聽, 連線先暫停至broker就緒才交給broker.handle, 使server-listen後即可連線, 不會因broker啟動中而被拒絕
     let server = net.createServer({ pauseOnConnect: true }, (socket) => {
         sSocket.add(socket)
@@ -572,6 +596,7 @@ function WPubsubServer(opt = {}) {
         pmStart.then(() => {
             if (broker && !broker.closed) {
                 guardPreAuth(socket)
+                stall.watch(socket, () => cutStalled(socket))
                 broker.handle(socket)
             }
             else {
@@ -668,6 +693,7 @@ function WPubsubServer(opt = {}) {
                 errs.push(err)
             }
         }
+        stall.stop()
         if (errs.length > 0) {
             throw errs[0]
         }

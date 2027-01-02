@@ -1,0 +1,66 @@
+# 現況:已知缺口與待辦
+
+本檔為 `state.md` 之分冊(2027-01-02 抽出):已知缺口、限制、待辦;各節內文所稱〈已知缺口與待辦〉即本檔.
+
+## 已知缺口與待辦
+
+- (2026-11-09 已處置)`aedes-server-factory` 從未被引用且其相依 `ws` 7.x 有 high 公告(GHSA-96hv-2xvq-fx4p)→ 主控裁定移除(`npm uninstall`),移除後全套 16 綠.
+- `tokens` 未給或為空陣列時允許所有連線(`authenticate`,JSDoc 已載明;啟動時固定提示一次,R-AUTH-02):主控裁定維持放行;改為預設拒絕屬對使用端之收嚴,待有需求再議.
+- (2026-12-04 ps894 已處置)是否驗證與白名單於建構時定案,清空呼叫端陣列不再全部放行(R-OPT-01).
+- (2026-12-04 ps894b 已處置)兩建構子之 `port` 給了而無效即拒絕建構;client `url` 驗協定與形式、拒絕帶帳密(R-OPT-04).
+- 未支援 WebSocket 路徑(`ws://host/path` 拒絕;修前路徑會被併上 `:port` 而變形);需要時另以新鍵設計.
+- (2026-12-05 ds901w 已處置)`reqServiceFunc` 之拒絕值經 JSON 傳輸失真(`Error` 變 `{}`、`BigInt` 無法序列化而呼叫端一直等待)、無逾時——已改 JSON 編碼(Error 轉一般物件、遮憑證)、不可序列化固定訊息、預設 300000 ms 逾時、`clear()` 了結等待者(R-COMU-04~07).
+- **worker 版無法提供服務**(`dist/*-comu.wk.umd.js` 之服務端):`procFun` 事件帶之 `pm` 無法結構化複製,主執行緒只收 `error` 事件,呼叫端永不返回(修前既有缺陷).worker 版作為調用端可用(2026-12-05 以 `./tmp` 試建並 `require` 載入實測往返與 reject Error 成功;2026-12-11 之協定改動後未再試建).**本輪不改,主控另立排程.**
+- (2026-12-11 ps927b 第一期已處置)死 session 無限排隊與同 topic 廣播:呼叫端改只訂閱自己之收件 topic、回應只送 `replyTo`(R-COMU-08),未給 clientId 者改 clean session(R-SESS-01).下列為第一期後之剩餘缺口.
+- **授權未實作(信任邊界;主控裁示 R6a 只文件化)**:持 token 者仍可明確訂閱讀取任何主題,含收件 topic(`wpubsub/res/#`、`#`),亦可冒發請求或回應;另同 token 下以他人之 clientId 連線可接手其 session.未來方向(主控裁示之方向 d):提供注入鉤子、規則由使用端撰寫,**必含 `authorizeForward`**(只做訂閱授權時,同一 SUBSCRIBE 封包中被拒之主題仍寫入持久化而於重連後送達;須於送出時再驗),並需 `authorizeSubscribe`、`authorizePublish` 與 token ↔ 身分之綁定;預設值(未設定即放行或預設拒絕)待裁示.網路明文(只開 TCP)亦屬此邊界之外.
+- **固定 clientId 而永不回來之死 session**(主控裁示 R7a 暫緩):broker 無離線 session 之過期與佇列上限;提供者以固定 id 結束後不再回來(如改名重佈),其 session 仍持續排入請求;呼叫端以固定 id 結束者只留收件 topic 之訂閱(殘留至多為其未完成請求之遲到回應).
+- **升版前 storage 內之舊 session 不清理**(主控裁示 R8a):舊版之呼叫端 session 仍訂閱請求 topic,升版後照舊被排入請求;README〈Upgrading〉建議升版時清空 storage.
+- **同一服務多個提供者時每個都執行並回覆**(主控裁示本輪範圍外):呼叫端以先到之回應為準,其餘回應無等待者而被忽略;非冪等之服務會重複執行.README 未載為設計,待另議.
+- `WPubsubClientComu` 建構之 `serviceName`(除保留前綴外)與 `funcs` 未檢 `+`／`#`(只影響自身之訂閱,不影響他人);`reqServiceFunc` 側已檢(R-COMU-07).2026-12-11 觀察,未改.
+- `'connection lost'` 依 `sessionPresent` 判定,故指定 clientId 而 broker 遺失其 session(如以新 storage 重啟)者亦 reject(R-SESS-01;T-SESS-07 以移除其持久訂閱模擬);被 reject 之請求可能已被執行,重試非冪等之服務有重複執行之風險(README 已載).
+- **broker 保留本端 session(指定 clientId)時,已送出而未獲確認之請求即使已逾時,重連後仍會送達並執行一次**(R-COMU-10 第 5 點;2026-12-29 ps1925 主控裁定以文件載明):移除該封包會使其後同識別碼之另一則訊息不送達(aedes 2.1.0、2.2.1 實測),故不移除;README 與 JSDoc 寫明「拒絕不代表沒有執行」.
+- (2026-12-12 ps1082 已處置)`opt.clientId` 無長度上限、`subscribe`／`unsubscribe` 超長 topic 使行程結束(已實測重現)——`clientId` 限 65523 位元組(兩建構子同一判定),各收 topic 之入口逾 65535 即拒絕(R-CLIENT-04).
+- (2026-12-12 ps1091 已處置)`opt.token` 無長度上限:`token` 之 UTF-8 逾 65535 位元組時,CONNECT 無法編碼,約 30 秒後 mqtt.js 之重連計時器拋未捕捉例外使行程結束——改為嚴格讀取併驗 ≤ 65535 位元組,給了而超長(或非字串)即同步拒絕建構,固定訊息 `invalid opt.token: must be a string of at most 65535 bytes` 不含值(R-CLIENT-05);進入 MQTT 封包之字串全集已盤點列表,其餘字串或限長於入口、或本套件不設(`will` 等).payload 之長度(MQTT 上限約 256 MB)未測.
+- Error 自定義之 `toJSON` 不採用(R-COMU-04;主控 2026-12-05 裁定維持):自有可列舉屬性含循環者(如 HTTP 用戶端錯誤之 `request`),拒絕時只剩 `name`、`message`、`code`,放在成功值內則回 `invalid result`.
+- (2026-12-09 pb1209 已處置)訊息含憑證之 `DOMException` 整個值傳不過去(wsemi 1.9.108):wsemi 1.9.109 起於遮罩副本保留 `code`,本套件遮罩後照傳(R-COMU-04o);JSDoc、README 已更新.
+- **只在類別原型存取器上之 `code`、`cause`、`errors` 不受遮罩檢查**(wsemi `maskDiagErr` 之限制;R-COMU-04 限制):`name`、`message`、自有屬性皆乾淨時,字串 `code`、非 Error 之 `cause`／`errors` 原樣傳出.已記回饋第 21 列,不在本套件繞過.
+- **監聽器隔離之前提與限度**(R-EVENT-01、R-EVENT-05;README 已載):使用端覆寫回傳物件之 `emit` 者隔離退化(同步拋錯中止其後者、async 拒絕不被觀察);`procFun` 之 async 拒絕發生時其後監聽器已被呼叫,其回覆先到者勝出.
+- (2026-12-20 pb1423 已處置)`WPubsubServer` 之 JSDoc `@returns` 原寫「Aedes broker 實例物件」,實際回傳事件物件(含 `clear()`)——已改寫.
+- `WPubsubClient.publish` 之 `msg` 不可序列化者(循環參考、bigint)以原生 `TypeError` 立即 reject(不待上線;R-CLIENT-11),非固定字串(R-CLIENT-08 殘餘);`publish` 之 `qos`(2026-12-12 ps1091c,R-CLIENT-08)、topic(2026-12-05,R-CLIENT-03)、`subscribe`(2026-12-12 ps1091b,R-CLIENT-07)與 `unsubscribe`(ps1091,R-CLIENT-06)之 topic 與 `qos`、`reqServiceFunc` 之 `serviceName`／`func`／topic(R-COMU-07)皆已檢測;`WPubsubClientComu` 內部呼叫 `publish` 皆給字面量 2.
+- (2026-12-12 ps1091 已處置)`unsubscribe` 給 `{ 主題: { qos } }` 物件形式使連線中斷:改為只收非空字串或非空字串之陣列,其他型別、空字串、陣列之無效項即 reject 固定訊息(陣列之項帶索引、不含值)、不送出、連線不中斷;空陣列維持 mqtt.js 之 `Error('Invalid topic empty_topic_list')`(R-CLIENT-06).JSDoc 與 README〈Upgrading〉已載.
+- (2026-12-12 ps1091b 已處置)`subscribe` 給 `''`、包裝字串 `new String`、類陣列物件、含 `''` 之陣列、物件之空鍵或無效之值、無效之 `qos` 等時 mqtt-packet 銷毀連線,且 session 重送該訂閱而**反覆重連**(實測 1.2 秒內 `close` 6 次)——改為只收非空字串、非空字串之陣列與 `{ 主題: { qos } }` 之一般物件(各主題之 `qos` 為 0、1、2),第 2 引數 `qos`(字串與陣列形式)須為 0、1、2,其餘於等待上線前 reject 固定訊息、不送出、連線不中斷(R-CLIENT-07);空陣列、`{}`、僅有 `resubscribe` 旗標之物件維持 mqtt.js 之 `Error('Invalid topic empty_topic_list')`.修前可用而改拒絕者:`qos` 為 `3`／`-1`／`1.5`／`NaN`(原靜默以 QoS 0 訂閱)、物件之項值為 falsy 值(`null`／`undefined`／`0`／`false`／`''`／`NaN`／`0n`;原改用第 2 引數)、類別實例或非自有可列舉 `qos` 之主題物件與選項;README〈Upgrading〉已載.
+- (2026-12-12 ps1091c 已處置)`publish` 之 `qos` 引數(ps1091b 探測 15 種形式後列範圍外、經主控裁示 ③A 於本輪做):無效值於呼叫當下不中斷連線;`3`／`-1`／`1.5`／`true`／`{}`／函數／字串 `'x'`、`'3'` 等以原生 `TypeError: Cannot read properties of undefined (reading '0')` reject,`null`、`''`、`NaN`、`false`、`0n` 以 QoS 0 靜默送出,`'1'`、`'2'`、`[1]`、`[2]`、`new Number(1)`、`new Number(2)`、`1n`、`2n` 以該 QoS 靜默送出(`'0'`、`[0]`、`new Number(0)` 亦 resolve 但封包畸形而未送達,同一連線上之下一個封包被 broker 誤判而斷線重連,本輪才查出)——改為與 `subscribe` 同以 `isQos` 檢查,不合即於等待上線前 reject 固定訊息 `invalid qos: must be one of 0, 1, 2`、不送出、連線不中斷;檢查依序為 topic、`qos`、msg 之處理(R-CLIENT-08).修前可用而改拒絕者:`null`、`''`、`NaN`、`false`、`0n`、`'1'`、`'2'`、`[1]`、`[2]`、`new Number(1)`、`new Number(2)`、`1n`、`2n`(原靜默 resolve 並送出)與 `'0'`、`[0]`、`new Number(0)`(原 resolve 但未送達);README〈Upgrading〉已載.
+- **mqtt.js 於主題未通過其萬用字元規則時之 reject 訊息帶回該主題**(2026-12-12 ps1091 讀 `mqtt/build/lib/client.js:654-656`、`:813-815` 之觀察,未改):`subscribe`／`unsubscribe` 之主題未過 mqtt.js 之 `validateTopics` 時以 `Invalid topic <該主題>` reject,原樣交給呼叫端(與呼叫端自己給的主題同一份、非憑證);本套件自有檢查之訊息一律不含值,此為與其不一致之處,不屬本輪範圍.
+- **`opt.handleMessage` 之限度**(2026-12-16,R-HANDLE-01;README 已載):處理函數未了結前同一連線之任何封包皆不處理(含本端發布、訂閱之確認),於其中等待 QoS 1/2 發布或訂閱者要待 keepalive 逾時才解開;keepalive(預設 60 秒)之 PINGRESP 亦排在佇列中,單次呼叫逾約 30 秒(至遲約 90 秒)或積壓累計逾約 30 秒即斷線重送(不遺失,部分呼叫重複);QoS 2 於 PUBREC 後訊息只在本行程記憶體,行程結束即遺失;worker 版無法傳函數(`DataCloneError`).
+- (2026-12-17 ps1280 已處置)`clear()` 於斷線後仍有在途之本端 QoS 1/2 發布時不返回;於 `offline` 監聽器內呼叫 `clear()` 其後仍重連(R-CLIENT-09).
+- (2026-12-20 ps1290 已處置)aedes 之保留訊息查詢無錯誤處理:`clear()` 時讀取未完、或紀錄讀取失敗即 `uncaughtException` 使行程結束——改為以 `broker-error` 交出(R-BROKER-08).
+- (2026-12-20 ps1290b 已處置)aedes 之 `delWill` 無錯誤處理:CONNECT 中刪除失敗(`clear()` 關閉資料庫時連線仍在建立,或該 clientId 之遺囑紀錄讀取失敗)即 `unhandledRejection` 使行程結束——改為以 `broker-error` 交出(R-BROKER-09).
+- (2026-12-20 ps1290c 已處置)本伺服端發不出之遺囑於清理時未接住之拒絕使行程週期性結束——清理端移除並回報(發布失敗者保留到下一輪),連線端拒絕授權不過之遺囑(R-BROKER-10,`test/api-will-sweep.test.mjs`).
+- (2026-12-20 pb1423 已處置)遺囑主題為空字串或含 `#`、`+` 者原被照收並於異常斷線時照發;超過 100 層者連線端照收而清理端移除;清理端移除失敗仍回報已移除——連線端一併拒絕、清理端移除、移除失敗只交出原錯誤(R-BROKER-10).
+- **傳遞相依 `ws` 之公告**(2026-12-17 `npm audit --omit=dev`):`mqtt` 帶入之 `ws` 8.0.0~8.22.2 有 1 high(GHSA-37g9-w4hg-h9qr);`mqtt` 之範圍 `^8.18.3` 容許 8.23.x,全新安裝會解析到修正版,本套件之 lockfile 未更新該項(本輪不動 `mqtt`).
+- **R-BROKER-05 之殘留**:緩解依賴 aedes 內部欄位(`client.deliverQoS`、`client.duplicates`)與公開之 `preConnect`;升級 aedes 時以 `test/api-broker-order.test.mjs` 把關(結構改變即轉紅).送達順序不保證(aedes 於持久化寫入較慢時不維持同主題同 QoS 之依序;序列化發布流程之代價與不完整見規則帳本).aedes 2.2.1 仍有此缺陷(2027-01-01 以拿掉緩解之複本實跑),無上游修正可升.
+- **訂閱索引之補正依賴持久化實例之五個訂閱方法**(R-BROKER-14):`aedes-persistence-level` 9.2.0 之記憶體內索引於重疊過濾式會漏列,以 `src/guardSubs.mjs` 於本套件內補正;該套件升級後以拿掉補正之複本重驗,已修正者移除.
+- **未完成之 QoS 2 往返跨連線累計**(R-SESS-02,README 已載):指定 `clientId` 之行程於往返中結束而不再完成者,累計至 1000 則後該 `clientId` 之 QoS 2 發布即被中斷連線(`client-error`),以 clean session 連線一次或重啟伺服端解除.
+- **屬性重複之 MQTT 5 CONNECT 得 CONNACK 0x82**(R-BROKER-07):aedes 於 `preConnect` 之前即拒絕,本套件無公開掛點可改為 returnCode 1;其餘 MQTT 5 CONNECT 仍得 returnCode 1,皆不驗證、不進入服務.
+- **其他 MQTT 5 與 aedes 2.x 新選項**:`keepaliveLimit` 未設(會影響 3.x 用戶端之 keepalive,無門檻依據);其餘僅 MQTT 5 有效.開放 MQTT 5 須另行裁示(持久化層丟 v5 properties).
+- (2026-12-02 ps814 已處置)`WPubsubClient` 之 `subscribe`/`publish`/`unsubscribe` 原以 `waitFun`(週期 1 秒)等待 online,connect 前呼叫之完成被量化為 1 秒之倍數 → 已改事件驅動(R-CLIENT-02);`clear()` 後仍在等待之呼叫當時維持等到 201 秒逾時才 reject(不另喚醒);**2026-12-17 ps1300 已改**:`clear()` 立即以同一字串 `'exceeded attemptNum'` reject 仍在等待者並清掉其計時器與監聽(R-CLIENT-10),使用端之行程不再因 `clear()` 後殘留之 201 秒計時器而於 `clear()` 後多活約 201 秒.
+- **`clear()` 立即 reject 之取捨**(2026-12-17 ps1300,R-CLIENT-10):等待上線者之 reject 值維持字串 `'exceeded attemptNum'`(與「逾時」同字樣,而非「已清除」;2026-12-29 主控裁定只把 Error 改為固定字串,本字串不動);呼叫端未接 `.catch` 之即發即忘式 `subscribe`／`publish` 於 `clear()` 時會得到 `unhandledRejection`(修前則於約 201 秒後得到,時機提前、結果相同);README〈Upgrading〉已載 reject 之值.
+- **`clear()` 之後之呼叫有兩個固定字串**(R-CLIENT-10,T-CW-11、13):`clear()` 之後、`close` 之前才呼叫,或於 `connect` 監聽器內同步 `clear()` 時已被喚醒之等待者,reject `'client cleared'`;未曾上線或連線已關閉者 reject `'exceeded attemptNum'`.服務調用之 `reqServiceFunc` 只有 `'client cleared'`.
+- **`WPubsubClientComu` 之 1 ms 脫勾計時器不隨 `clear()` 取消**(既有,2026-12-17 ps1300 外審指出,非同一成因而未改):`clear()` 前 1 ms 內到達之訊息仍會於 `clear()` 後執行其 `procFun`;不等待其 `pm`、不回覆(R-COMU-09),不拖住行程.
+- **伺服端之資源上限未涵蓋者**(R-BROKER-11):單一訊息內 JSON 之元素數與巢狀深度不限制(大小在上限內仍整份解析);每一來源之連線數不限制,由部署端(防火牆、反向代理)限制;用戶端之收訊無大小上限.
+- **兩端之 `opt.maxMessageBytes` 須由使用端設成一致**(R-BROKER-11、R-CLIENT-12,README 已載):用戶端之上限大於伺服端者,發布超過伺服端上限之 QoS 1、2 訊息時,mqtt.js 於每次重連後重送而使連線反覆中斷,至 `clear()` 為止;伺服端以 `client-error`(`packet too large`)可見.兩端不互相告知上限.
+- **`opt.token` 未達 4 個 UTF-16 碼元者不遮罩**(wsemi 之遮罩規則;README、JSDoc 已載,2026-12-29 裁定不改程式):請使用足夠長之權杖.
+- **拒絕值之遮罩檢查仍可能呼叫 Error 之 `toJSON`**(wsemi `maskDiagErr` 之行為;R-COMU-04 限制):限於一般物件之 `toJSON`／`toString` 所回傳內容內之 Error,回傳值不送出;已記回饋 #51.
+- **服務調用對一種 BigInt 包裝值送出 `{}` 而非拒絕**(R-COMU-04 之限制,2026-12-29 發現,晚於 1.0.118 起):只限原型被改換或自有型別標籤為 `undefined` 之 `Object(1n)`;精確判定使編碼耗時約為 3.5 至 7 倍,故不採用(主控裁定 2026-12-29).
+- **正常之伺服端 `clear()` 不主動中斷尚未完成 CONNECT 之連線**(既有行為,2026-12-29 觀察,未改):等到該連線結束或 aedes 之 `connectTimeout`(30 秒)才完成(R-BROKER-12〈範圍外〉).
+- **`procFun` 之事件物件不含呼叫者身分**(README〈何時用／不適用〉已載):`input` 內自報之身分不可信,不得據以授權;需依呼叫者授權者本套件目前無對應機制.
+- **QoS 1/2 訊息於「第一次訂閱」之前發布者不送達**(MQTT 語意,2026-12-17 ps1300 文件化,R-CLIENT-10 之 T-CW-10 釘住):broker 只為「已有訂閱」之 session 排入離線訊息,訂閱者尚未訂閱過時發布之訊息(任何 QoS)不會留存;訂閱者須先以固定 `clientId` 訂閱一次,其後離線期間發布者之 QoS 1/2 訊息才於重連後送達;README〈何時用／不適用〉已載.
+- **`WPubsubServer.clear()` 於啟動失敗(埠被占用)後之「久不返回」未能重現**(2026-12-17 ps1300 實測 11 種變體,`clear()` 皆 1~76 ms 返回、行程立即結束):變體含占用者為一般 TCP 伺服器或另一個 `WPubsubServer`、有／無 `host`、有／無 `error` 監聽器、立即／延後 `clear()`、storage 被占用、storage 路徑無效、占埠加無效 storage、兩個伺服器占同一埠、占埠後有用戶端連入占用者;疑似誤判自「用戶端連至被占用之埠、其 `subscribe` 等待者使行程多活約 201 秒」(已由 R-CLIENT-10 處置).程式未因此改動;使用端若再遇,請提供其建構選項與觸發順序.
+- 既有 2 案(`pubsub.test.mjs`、`pubsub_comu.test.mjs`)已於 2026-12-02 改為事件同步(見規則帳本「測試所依之行為」);仍未依規範整理者:檔名無 `api-`/`unit-` 前綴、使用常用埠 8080/8081、storage 在 cwd(`./_db`、`./_db_comu`,`.gitignore` 已列):日後視需要處理.
+- (2026-12-04 ps894 已處置)`WPubsubClientComu` 以空 `funcs` 建構時印出 `Invalid topic empty_topic_list` 之雜訊(R-COMU-02).
+- `srv.mjs` 之 `setTimeout(..., 11116000)` 為示範腳本,不影響套件.
+- (2026-12-06 wp958)`WPubsubClientComu` 之 `funcs` 各項未檢測型別:含 `undefined` 項(且與其他字串項並列;單獨 `[undefined]` 經 `isearr` 視為空)時,服務端記錄之 func 名為空(`func[]`)、對應 topic 為 `<serviceName>:undefined`.屬誤用,規格未定義,未釘住,僅列為機械變異之等價說明(規則帳本〈機械變異檢查〉).需要時另依〈輸入參數之檢測機制〉為 `funcs` 加項目型別檢測.
+- **過長待整理之檔**(逾約 30KB;2027-01-02):`sgud/rule/rulebook_broker.md`、`sgud/rule/rulebook_mutcheck.md`、`sgud/feedback/feedback.md`(`sgud/state/state.md` 已於 2027-01-02 分冊).
+- **待送資料之進度以作業系統交付之位元組為準**(R-BROKER-15):收取速度低於約每秒 16 KB 者於預設之 20 秒可能被中斷(README 已載宜加大之速度);持續以極慢速度確認者視為有進度,不中斷.
+- **未獲接受即中斷之通知為固定訊息,不分原因**(R-CLIENT-14):握手被拒之狀態碼由 mqtt.js 丟棄,取不到.
+- **連線建立中呼叫 `clear()` 不得連上**(T-CL-06):已有測試,在 `test/api-clear.test.mjs`(R-CLIENT-09).
